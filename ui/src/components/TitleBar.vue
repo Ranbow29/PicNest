@@ -551,11 +551,10 @@ async function onKey(e) {
 .bar-content {
   /* 45 > 裁剪层 30 / 裁剪条 40：裁剪时左上返回与右上窗控必须可点 */
   position: relative; z-index: 45; height: 42px; display: flex; align-items: center;
+  touch-action: none; user-select: none;
   /* 2026-11-15：不再用 CSS -webkit-app-region: drag。
-     那会让 WebView2 在 WM_NCHITTEST 直接返回 HTCAPTION，整条顶栏被系统拖窗循环接管，
-     鼠标移动不再走 DOM，hover 高亮明显滞后（用户反馈“鼠标掠过按钮高亮卡”）。
-     改由 api.js 里的 mousedown 接管（closest('.titlebar .bar-content') → win.startDragging()），
-     双击最大化也在那里处理。
+     改由 api.js 里的 pointerdown 接管（鼠标走 win.startDragging()，数位笔走 main_win_drag_* 双引擎），
+     双击/双击笔尖最大化也在那里处理。
      下面的 no-drag 规则必须保留：JS 靠读祖先链上的 app-region:no-drag 判断该不该拖。 */
 }
 /* 拖拽区里的交互控件必须显式挖空，否则会被当成标题栏 */
@@ -654,7 +653,7 @@ button.tool.funnel .badge {
   background: var(--accent); color: #fff; font-size: 9px; font-style: normal;
   display: flex; align-items: center; justify-content: center; padding: 0 3px;
 }
-.funnel-pop { position: absolute; top: 50px; left: 0; z-index: 50; border-radius: 16px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); }
+.funnel-pop { position: absolute; top: 50px; left: 0; z-index: 50; border-radius: var(--radius-dialog); box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); }
 .vo-panel {
   position: absolute; top: 50px; left: 0; z-index: 50; width: 300px; border-radius: 16px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
   background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.2);
@@ -748,10 +747,10 @@ button.tool.funnel .badge {
 .set-copy-btn {
   padding: 4px 10px; border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border); background: var(--panel);
-  font-size: 11px; color: var(--text-1); cursor: pointer;
+  font-size: 11px; color: var(--text); cursor: pointer;
   transition: all 0.18s ease; flex-shrink: 0;
 }
-.set-copy-btn:hover { background: var(--hover); border-color: var(--accent); color: var(--accent); }
+.set-copy-btn:hover { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); }
 .set-copy-btn.recording { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .set-desc.set-ok { color: #3fb950; font-weight: 500; }
 .set-desc.set-err { color: #e5484d; font-weight: 500; }

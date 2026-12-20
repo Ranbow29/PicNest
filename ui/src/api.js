@@ -53,33 +53,263 @@ if (typeof window !== 'undefined' && isTauri()) {
   window.addEventListener('error', (ev) => sendDiag(`window.error: ${ev?.message || ev} @ ${ev?.filename || ''}:${ev?.lineno || 0}`))
   window.addEventListener('unhandledrejection', (ev) => sendDiag(`unhandledrejection: ${ev?.reason?.message || ev?.reason || 'unknown'}`))
 
-  // Tauri 无边框窗口拖动接管：替代 Electron 的 CSS -webkit-app-region: drag
-  window.addEventListener('mousedown', (ev) => {
-    if (ev.button !== 0) return
-    if (document.body?.classList?.contains('picnest-dragging-out')) return
+  // Tauri 无边框窗口拖动接管：鼠标保留原生 startDragging()（支持 Aero Snap），数位笔/触控走 Rust SetWindowPos 双引擎
+  const DRAG_SKIP_SELECTOR = 'button, a, input, textarea, select, option, label, [role="button"], [contenteditable="true"], [data-no-drag], .no-drag, .vo-wrap, .zoom-slider, .search, .bar-controls, .win-btn, .scale-box'
+  let lastWinPointerDownMs = 0
+  let lastPenTapMs = 0
+  let lastPenTapX = 0
+  let lastPenTapY = 0
+  let lastPenDragMoved = false
+
+  const penWinDrag = {
+    active: false,
+    pointerId: -1,
+    captureEl: null,
+    tracksLbutton: false,
+    startMs: 0,
+    seq: 0,
+    anchorClientX: 0,
+    anchorClientY: 0,
+    deltaInFlight: false,
+    moveDoneTs: 0,
+    useEventTs: false,
+    tsOffset: 0,
+    cursorActive: false,
+    didMove: false,
+    beginPromise: null,
+  }
+
+  function detachPenWinListeners() {
+    window.removeEventListener('pointermove', onPenWinMove)
+    window.removeEventListener('pointerup', onPenWinUp)
+    window.removeEventListener('mouseup', onPenWinUp)
+    window.removeEventListener('pointercancel', onPenWinCancel)
+    window.removeEventListener('blur', onPenWinBlur)
+    penWinDrag.deltaInFlight = false
+    penWinDrag.moveDoneTs = 0
+    penWinDrag.cursorActive = false
+  }
+
+  async function sendPenWinDelta(dx, dy, mySeq) {
+    if (penWinDrag.deltaInFlight) return
+    penWinDrag.deltaInFlight = true
+    try {
+      const res = await tauriInvoke('main_win_drag_delta', { dx, dy }).catch(() => null)
+      penWinDrag.moveDoneTs = performance.now()
+      if (mySeq === penWinDrag.seq && res?.cursorActive) {
+        penWinDrag.cursorActive = true
+      }
+    } finally {
+      penWinDrag.deltaInFlight = false
+    }
+  }
+
+  async function finishPenWinDrag(reason = 'unknown') {
+    if (!penWinDrag.active && !penWinDrag.beginPromise) return
+    lastPenDragMoved = penWinDrag.didMove
+    penWinDrag.active = false
+    penWinDrag.tracksLbutton = false
+    penWinDrag.seq += 1
+    const capEl = penWinDrag.captureEl
+    const capPid = penWinDrag.pointerId
+    detachPenWinListeners()
+    penWinDrag.captureEl = null
+    penWinDrag.pointerId = -1
+    penWinDrag.didMove = false
+    try {
+      if (capEl && capPid >= 0 && capEl.hasPointerCapture?.(capPid)) {
+        capEl.releasePointerCapture(capPid)
+      }
+    } catch {}
+    const pendingBegin = penWinDrag.beginPromise
+    penWinDrag.beginPromise = null
+    if (pendingBegin) {
+      try {
+        const res = await pendingBegin
+        if (res && !res.dragging) return
+      } catch {}
+    }
+    try {
+      await tauriInvoke('main_win_drag_end', { reason })
+    } catch {}
+  }
+
+  function onPenWinMove(e) {
+    if (!penWinDrag.active) return
+    if (typeof e?.pointerId === 'number' && penWinDrag.pointerId >= 0 && e.pointerId !== penWinDrag.pointerId) return
+    if (!penWinDrag.tracksLbutton && Date.now() - penWinDrag.startMs >= 60) {
+      if (e.buttons === 0 && (typeof e.pressure !== 'number' || e.pressure === 0)) {
+        finishPenWinDrag('hover_release')
+        return
+      }
+    }
+    const cx = Number(e?.clientX)
+    const cy = Number(e?.clientY)
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return
+    const errX = cx - penWinDrag.anchorClientX
+    const errY = cy - penWinDrag.anchorClientY
+    if (Math.abs(errX) >= 3 || Math.abs(errY) >= 3) {
+      penWinDrag.didMove = true
+    }
+    const penContact = e.buttons !== 0 || (typeof e.pressure === 'number' && e.pressure > 0)
+    const evNow = penWinDrag.useEventTs && Number.isFinite(Number(e?.timeStamp)) && Number(e.timeStamp) > 0
+      ? Number(e.timeStamp) + penWinDrag.tsOffset
+      : performance.now()
+    if (!penWinDrag.cursorActive && penContact && !penWinDrag.deltaInFlight && evNow > penWinDrag.moveDoneTs) {
+      const dpr = Math.max(1, window.devicePixelRatio || 1)
+      const dx = Math.round(errX * dpr)
+      const dy = Math.round(errY * dpr)
+      if (dx !== 0 || dy !== 0) {
+        sendPenWinDelta(dx, dy, penWinDrag.seq)
+      }
+    }
+  }
+
+  function onPenWinUp(e) {
+    if (!penWinDrag.active) return
+    if (typeof e?.pointerId === 'number' && penWinDrag.pointerId >= 0 && e.pointerId !== penWinDrag.pointerId) return
+    finishPenWinDrag(e?.type || 'pointerup')
+  }
+
+  function onPenWinCancel(e) {
+    if (!penWinDrag.active) return
+    if (typeof e?.pointerId === 'number' && penWinDrag.pointerId >= 0 && e.pointerId !== penWinDrag.pointerId) return
+    finishPenWinDrag('pointercancel')
+  }
+
+  function onPenWinBlur() {
+    if (penWinDrag.active) finishPenWinDrag('blur')
+  }
+
+  function findDragRoot(ev) {
+    if (document.body?.classList?.contains('picnest-dragging-out')) return null
     const target = ev.target
-    if (!target || typeof target.closest !== 'function') return
-    const dragRoot = target.closest('.titlebar .bar-content, .sidebar .brand')
-    if (!dragRoot) return
-    if (target.closest('button, a, input, textarea, select, option, label, [role="button"], [contenteditable="true"], [data-no-drag], .no-drag, .vo-wrap, .zoom-slider, .search, .bar-controls, .win-btn')) return
+    if (!target || typeof target.closest !== 'function') return null
+    const dragRoot = target.closest('.titlebar .bar-content, .sidebar .brand, .vs-topbar, .vs-modal-mask')
+    if (!dragRoot) return null
+    if (target.closest(DRAG_SKIP_SELECTOR)) return null
     let cur = target
     while (cur && cur !== document.body) {
       try {
         const st = window.getComputedStyle(cur)
         const ar = st.getPropertyValue('app-region') || st.getPropertyValue('-webkit-app-region') || st.webkitAppRegion || ''
-        if (String(ar).trim() === 'no-drag') return
+        if (String(ar).trim() === 'no-drag') return null
       } catch {}
       if (cur === dragRoot) break
       cur = cur.parentElement
     }
+    return dragRoot
+  }
+
+  function handleWindowDragStart(ev, fromMouseFallback = false) {
+    if (fromMouseFallback && Date.now() - lastWinPointerDownMs < 120) return
+    if (!fromMouseFallback) lastWinPointerDownMs = Date.now()
+    if (ev.button === 2 || ev.button === 5) return
+    if (fromMouseFallback && ev.button !== 0) return
+    if (!fromMouseFallback && ev.pointerType === 'mouse' && ev.button !== 0) return
+
+    const dragRoot = findDragRoot(ev)
+    if (!dragRoot) return
     const win = getCurrentWindow()
-    if (ev.detail >= 2) {
-      ev.preventDefault()
+    const canToggleMax = !dragRoot.classList.contains('vs-modal-mask')
+
+    const isPenOrTouch = !fromMouseFallback && (ev.pointerType === 'pen' || ev.pointerType === 'touch')
+    if (!isPenOrTouch) {
+      if (canToggleMax && ev.detail >= 2) {
+        ev.preventDefault()
+        win.toggleMaximize().catch(() => {})
+        return
+      }
+      win.startDragging().catch(() => {})
+      return
+    }
+
+    ev.preventDefault()
+    const now = Date.now()
+    const cx = Number(ev.clientX) || 0
+    const cy = Number(ev.clientY) || 0
+    if (
+      canToggleMax &&
+      !lastPenDragMoved &&
+      now - lastPenTapMs < 340 &&
+      Math.hypot(cx - lastPenTapX, cy - lastPenTapY) <= 14
+    ) {
+      lastPenTapMs = 0
+      lastPenDragMoved = false
       win.toggleMaximize().catch(() => {})
       return
     }
-    win.startDragging().catch(() => {})
-  })
+    lastPenTapMs = now
+    lastPenTapX = cx
+    lastPenTapY = cy
+    lastPenDragMoved = false
+
+    if (penWinDrag.active) {
+      finishPenWinDrag('restart_prev')
+      return
+    }
+
+    const anchorRatioX = Math.max(0.15, Math.min(0.85, cx / Math.max(1, window.innerWidth || 1)))
+    const anchorY = Math.max(8, Math.min(48, cy))
+    penWinDrag.seq += 1
+    const mySeq = penWinDrag.seq
+    penWinDrag.active = true
+    penWinDrag.tracksLbutton = false
+    penWinDrag.deltaInFlight = false
+    penWinDrag.moveDoneTs = 0
+    penWinDrag.cursorActive = false
+    penWinDrag.didMove = false
+    penWinDrag.startMs = now
+    penWinDrag.anchorClientX = cx
+    penWinDrag.anchorClientY = cy
+    const rawTs = Number(ev?.timeStamp)
+    const nowTs = performance.now()
+    penWinDrag.useEventTs = Number.isFinite(rawTs) && rawTs > 0 && Math.abs(nowTs - rawTs) < 500
+    penWinDrag.tsOffset = penWinDrag.useEventTs ? nowTs - rawTs : 0
+    penWinDrag.pointerId = typeof ev.pointerId === 'number' ? ev.pointerId : -1
+    penWinDrag.captureEl = dragRoot
+    if (penWinDrag.pointerId >= 0) {
+      try {
+        dragRoot.setPointerCapture?.(penWinDrag.pointerId)
+      } catch {}
+    }
+
+    window.addEventListener('pointermove', onPenWinMove, { passive: true })
+    window.addEventListener('pointerup', onPenWinUp)
+    window.addEventListener('mouseup', onPenWinUp)
+    window.addEventListener('pointercancel', onPenWinCancel)
+    window.addEventListener('blur', onPenWinBlur)
+
+    const p = tauriInvoke('main_win_drag_begin', { isPen: true, anchorRatioX, anchorY })
+      .then((res) => {
+        if (mySeq !== penWinDrag.seq) return res
+        if (!res?.ok || !res.dragging) {
+          penWinDrag.active = false
+          penWinDrag.tracksLbutton = false
+          detachPenWinListeners()
+          penWinDrag.captureEl = null
+          penWinDrag.pointerId = -1
+        } else {
+          penWinDrag.active = true
+          penWinDrag.tracksLbutton = !!res.tracksLbutton
+        }
+        return res
+      })
+      .catch(() => {
+        if (mySeq === penWinDrag.seq) {
+          penWinDrag.active = false
+          penWinDrag.tracksLbutton = false
+          detachPenWinListeners()
+          penWinDrag.captureEl = null
+          penWinDrag.pointerId = -1
+        }
+        return null
+      })
+    penWinDrag.beginPromise = p
+  }
+
+  window.addEventListener('pointerdown', (ev) => handleWindowDragStart(ev, false))
+  window.addEventListener('mousedown', (ev) => handleWindowDragStart(ev, true))
   const safeInvoke = async (cmd, args = {}) => {
     try {
       return await tauriInvoke(cmd, args)

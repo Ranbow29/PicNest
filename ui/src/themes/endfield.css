@@ -27,6 +27,7 @@
   --panel-edge: transparent;
   --radius: 0px;
   --radius-panel: 0px;
+  --radius-dialog: 0px;
   --blur: 0px;
 
   /* 严格禁衬线：宽体硬朗无衬线 + 工业等宽数字 */

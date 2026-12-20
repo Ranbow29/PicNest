@@ -10,7 +10,7 @@ const dlg = computed(() => lib.dupDialog)
 const mode = computed(() => dlg.value.mode || 'files')
 const count = computed(() => dlg.value.count || dlg.value.items.length)
 const choice = ref('use-existing')
-const fmtSize = (n) => (n > 1048576 ? (n / 1048576).toFixed(0) + 'KB' : (n / 1024).toFixed(0) + 'KB')
+const fmtSize = (n) => (n > 1048576 ? (n / 1048576).toFixed(0) + 'MB' : (n / 1024).toFixed(0) + 'KB')
 watch(() => dlg.value.open, (v) => { if (v) choice.value = 'use-existing' })
 
 function confirm() {

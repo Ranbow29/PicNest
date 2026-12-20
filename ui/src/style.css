@@ -60,6 +60,7 @@
   --paper-blend: multiply;
   --radius: 14px;
   --radius-panel: 6px; /* 主面板：锐利小圆角（详情浮岛保持 14px，ZCode 层次） */
+  --radius-dialog: 16px; /* 二级弹窗/弹出层统一走这个，主题只需改一处 */
   --blur: 22px;
   --font-serif: Georgia, 'Times New Roman', 'Source Han Serif SC', 'Noto Serif SC', 'SimSun', serif;
   --font-sans: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
@@ -128,7 +129,7 @@
     --panel-insp-mid: rgba(255, 255, 255, 0.93);
     --panel-insp-low: rgba(255, 255, 255, 0.86);
     --panel-insp-bot: rgba(255, 255, 255, 0.60);
-  --amb-blur: 92px; --amb-sat: 1.16; --amb-bright: 1.04; --amb-opacity: 0.20; --amb-veil: rgba(60, 50, 30, 0.05);
+  --amb-blur: 92px; --amb-sat: 1.16; --amb-bright: 1.04; --amb-opacity: 0.20; --amb-veil: rgba(0, 0, 0, 0.05);
   --paper-opacity: 0.13;
   --paper-blend: multiply;
 }

@@ -462,7 +462,7 @@ defineExpose({
   background: var(--panel-strong);
   backdrop-filter: blur(var(--blur)) saturate(1.1);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-dialog);
   box-shadow: var(--shadow-float);
   color: var(--text);
   display: flex;

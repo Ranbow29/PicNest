@@ -1117,7 +1117,7 @@ export const useLibrary = defineStore('library', {
           }
           if (touched) {
             this.suppressWaveUntil = Date.now() + 700
-            this.layoutTick++
+            this.bumpLayoutNow()
           }
         }
         // 列表缓存里存的是旧路径，必须作废（下次进目录重新查）
@@ -1224,7 +1224,7 @@ export const useLibrary = defineStore('library', {
       api.generateThumbnailsBatch([p]).then(async (res) => {
         const hit = (res?.results || [])[0]
         const thumb = hit?.thumbnail_path || ''
-        if (thumb) { img.thumbnail_path = thumb; this.layoutTick++ }
+        if (thumb) { img.thumbnail_path = thumb; this.bumpLayout() }
         for (const [rel, mem] of Object.entries(this.dirMemory)) {
           if (mem.cover === p) await this.patchDirMemory(rel, { coverThumb: thumb })
         }
@@ -1535,6 +1535,7 @@ export const useLibrary = defineStore('library', {
         diag(`loadImages got ${next?.length ?? 0} items gen=${gen}`)
         // 预解码交给网格层的换屏闸门，store 不再阻塞（否则点击后要等半秒才跳）
         this.images = (next || []).map(markRaw)
+        this.error = '' // 成功载入即清：上一轮的失败提示不该常驻侧栏
         this.loadedLocKey = reqKey // 数据已就位，网格现在可以重新画了
         this.selectedPath = null
         this.selectedPaths = []
@@ -1588,6 +1589,21 @@ export const useLibrary = defineStore('library', {
         this._layoutBumpTimer = null
         this.layoutTick++
       }, delay)
+    },
+
+    /* 单次显式交互（点筛选、删图、拖尺寸）用：合并到下一帧再重排，
+       既不像 bumpLayout 那样拖 220ms 粘手，也不会同一帧里连排几次。 */
+    bumpLayoutNow() {
+      /* 延迟合并器还在倒计时的话，等它到点会再白排一次：显式交互已经排过了，直接取消 */
+      if (this._layoutBumpTimer) {
+        clearTimeout(this._layoutBumpTimer)
+        this._layoutBumpTimer = null
+      }
+      if (this._layoutNowRaf) return
+      this._layoutNowRaf = requestAnimationFrame(() => {
+        this._layoutNowRaf = null
+        this.layoutTick++
+      })
     },
 
     /* 标签：当前根的全量标签 + 图片关联；筛选面板与详情共用 */
@@ -2290,7 +2306,7 @@ export const useLibrary = defineStore('library', {
       } catch {
         for (const it of need) this.displayThumbs[it.path] = { p: '', m: it.mtime || 0 }
       }
-      this.layoutTick++
+      this.bumpLayout()
     },
 
     // ---- 色板索引：渐进构建（分步防挂起）----
@@ -2412,13 +2428,13 @@ export const useLibrary = defineStore('library', {
             }
           } catch { /* 超时：下轮跳过，不影响其余 */ }
           if (dirty >= 24) {
-            this.layoutTick++
+            this.bumpLayout()
             dirty = 0
           }
           await new Promise((r) => setTimeout(r, 60))
         }
       } finally {
-        if (dirty > 0 && gen === this._loadGen) this.layoutTick++
+        if (dirty > 0 && gen === this._loadGen) this.bumpLayout()
         this.thumbsFilling = false
       }
     },
@@ -2690,7 +2706,7 @@ export const useLibrary = defineStore('library', {
         this.sortMode = 'manual'
         localStorage.setItem('picnest.sortMode', 'manual')
         this.images = nextOrder
-        this.layoutTick++
+        this.bumpLayoutNow()
         const exist = new Set(nextOrder.map((i) => i.file_path))
         this.selectedPaths = keep.filter((p) => exist.has(p))
         this.selectedPath = this.selectedPaths[this.selectedPaths.length - 1] || null
@@ -2727,7 +2743,7 @@ export const useLibrary = defineStore('library', {
     toggleHideOrderNumbers() {
       this.hideOrderNumbers = !this.hideOrderNumbers
       localStorage.setItem('picnest.hideOrderNumbers', this.hideOrderNumbers ? '1' : '0')
-      this.layoutTick++
+      this.bumpLayoutNow()
     },
     setShowSubfolderContent(v) {
       this.showSubfolderContent = !!v

@@ -225,6 +225,24 @@ const currentFolderNode = computed(() => {
 })
 const subfolders = computed(() => currentFolderNode.value?.children || [])
 const trashFolders = computed(() => (lib.view === 'trash' ? lib.trashFolders : []))
+/* 空状态文案：搜索无结果 / 被筛选筛空 / 文件夹真没图，三者不能混为一谈 */
+const emptyKind = computed(() => {
+  if (lib.view === 'search' && lib.searchQuery) return 'search'
+  if (lib.images.length && lib.activeFilterCount()) return 'filter'
+  return lib.view === 'trash' ? 'trash' : 'empty'
+})
+const emptyTitle = computed(() => {
+  if (emptyKind.value === 'search') return `没有匹配「${lib.searchQuery}」的图片`
+  if (emptyKind.value === 'filter') return '没有符合筛选条件的图片'
+  if (emptyKind.value === 'trash') return '回收站是空的'
+  return subfolders.value.length ? '此文件夹暂无直属图片' : '此文件夹暂无图片'
+})
+const emptyHint = computed(() => {
+  if (emptyKind.value === 'search') return '换个关键词，或者清空筛选条件再看看'
+  if (emptyKind.value === 'filter') return '放宽或清空筛选条件，就能看到这里的图片'
+  if (emptyKind.value === 'trash') return '删除的图片会先在这里停留，随时可以还原'
+  return '把图片或网页图片拖进窗口，就能收进这里'
+})
 const SF_CARD_W = 168
 const SF_CARD_H = 136
 const SF_GAP = 14
@@ -739,7 +757,7 @@ watch(visible, (vis) => {
       inFlight.delete(r?.file_path)
     }
     if (!results.length) for (const p of need) inFlight.delete(p) // 整批失败：立即释放重试
-    lib.layoutTick++
+    lib.bumpLayout()
   })
 })
 
@@ -759,12 +777,12 @@ function onCellImgError(cell, ev) {
   if (cur) {
     const im = new Image()
     im.onload = () => {
-      lib.layoutTick++ // 图其实没问题：让格子重新算一次就好
+      lib.bumpLayout() // 图其实没问题：让格子重新算一次就好
     }
     im.onerror = () => {
       if (cell.srcKind === 'display') displayBroken.add(p)
       degradeCell(cell)
-      lib.layoutTick++
+      lib.bumpLayout()
     }
     im.src = cur + (cur.includes('?') ? '&' : '?') + 'rechk=' + Date.now()
     return
@@ -1334,15 +1352,15 @@ onBeforeUnmount(() => {
       <span class="ld-dots"><i /><i /><i /></span>
       <span class="ld-text">载入中</span>
     </div>
-    <div v-else-if="!lib.images.length && !(lib.view === 'trash' && trashFolders.length)" class="state overlay-state empty-state">
+    <div v-else-if="!sortedImages.length && !(lib.view === 'trash' && trashFolders.length)" class="state overlay-state empty-state">
       <svg class="es-mark" viewBox="0 0 64 64" aria-hidden="true">
         <rect x="10" y="16" width="34" height="40" rx="5" />
         <rect x="20" y="8" width="34" height="40" rx="5" />
         <path d="M26 38l7-8 6 6 4-4 7 8" />
         <circle cx="31" cy="20" r="2.6" />
       </svg>
-      <div class="es-title">{{ lib.view === 'trash' ? '回收站是空的' : (subfolders.length ? '此文件夹暂无直属图片' : '此文件夹暂无图片') }}</div>
-      <div class="es-hint">{{ lib.view === 'trash' ? '删除的图片会先在这里停留，随时可以还原' : '把图片或网页图片拖进窗口，就能收进这里' }}</div>
+      <div class="es-title">{{ emptyTitle }}</div>
+      <div class="es-hint">{{ emptyHint }}</div>
     </div>
   </div>
 </template>

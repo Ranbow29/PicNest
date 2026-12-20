@@ -202,6 +202,11 @@ pub(crate) fn verify_staged_file(staged: &StagedFile) -> Result<(), String> {
     verify_file_payload(&staged.final_path, staged.size, &staged.sha256)
 }
 
+/// 覆盖式写入前的校验：目标文件还没被顶掉，坏内容只落在临时文件上。
+pub(crate) fn verify_staged_temp(staged: &StagedFile) -> Result<(), String> {
+    verify_file_payload(&staged.temp_path, staged.size, &staged.sha256)
+}
+
 pub(crate) fn commit_staged(staged: &StagedFile) -> Result<(), String> {
     if staged.final_path.exists() {
         return Err(format!("目标已存在，拒绝覆盖: {}", staged.final_path.display()));

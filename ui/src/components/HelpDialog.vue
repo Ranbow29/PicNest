@@ -262,7 +262,7 @@ function openGithubRepo() {
 
 <style scoped>
 .hp-layer { position: fixed; inset: 0; z-index: 945; display: flex; align-items: center; justify-content: center; background: rgba(20, 18, 14, 0.38); backdrop-filter: blur(3px); }
-.hp-card { width: min(760px, 92vw); height: min(84vh, 900px); display: flex; flex-direction: column; background: var(--panel-strong); backdrop-filter: blur(var(--blur)) saturate(1.1); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-float); animation: hp-in 0.18s var(--ease-overshoot); overflow: hidden; }
+.hp-card { width: min(760px, 92vw); height: min(84vh, 900px); display: flex; flex-direction: column; background: var(--panel-strong); backdrop-filter: blur(var(--blur)) saturate(1.1); border: 1px solid var(--border); border-radius: var(--radius-dialog); box-shadow: var(--shadow-float); animation: hp-in 0.18s var(--ease-overshoot); overflow: hidden; }
 @keyframes hp-in { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
 .hp-head { display: flex; align-items: baseline; gap: 10px; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
 .hp-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; }

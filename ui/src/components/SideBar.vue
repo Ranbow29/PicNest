@@ -370,7 +370,7 @@ async function dropOnLib(e, l) {
 .sidebar > * {
   min-width: calc(var(--sb-target-w, 240px) - 16px);
 }
-.brand { display: flex; align-items: center; gap: 8px; padding: 1px 4px 8px 10px; border-bottom: 1px solid var(--border); user-select: none; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 1px 4px 8px 10px; border-bottom: 1px solid var(--border); user-select: none; touch-action: none; }
 .brand h1 { font-family: var(--font-serif); font-size: 19px; margin: 0; letter-spacing: 3px; line-height: 1.15; white-space: nowrap; flex-shrink: 0; }
 .brand-meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .brand .sub { font-size: 10px; color: var(--text-2); letter-spacing: 1.4px; white-space: nowrap; }

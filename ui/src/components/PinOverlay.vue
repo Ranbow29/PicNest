@@ -11,8 +11,6 @@ const info = reactive({
   pngUrl: '',
 })
 
-const loaded = ref(false)
-const zoom = ref(1)
 const opacity = ref(1)
 const flipX = ref(false)
 const grayscale = ref(false)
@@ -20,17 +18,32 @@ const clickThrough = ref(false)
 const throughHotkey = ref('Alt+Shift+P')
 const isDragging = ref(false)
 const hudText = ref('')
-const ctxMenu = reactive({ open: false, x: 0, y: 0 })
 
 let hudTimer = 0
 let readySent = false
 let unlistenThrough = null
 let unlistenThroughHotkey = null
 let unlistenDragState = null
+let unlistenViewState = null
 
 let dragPointerId = -1
+let dragCaptureEl = null
 let dragTracksLbutton = false
+let dragIsPen = false
 let dragStartMs = 0
+let dragSeq = 0
+let lastPointerDownMs = 0
+let lastScreenX = 0
+let lastScreenY = 0
+let penAnchorClientX = 0
+let penAnchorClientY = 0
+let penDeltaInFlight = false
+let penMoveDoneTs = 0
+let penUseEventTs = false
+let penTsOffset = 0
+let dragCursorActive = false
+let didMoveDuringDrag = false
+let lastDragMovedAt = 0
 let dragBeginPromise = null
 
 let zoomInFlight = false
@@ -39,6 +52,7 @@ let zoomAnchorRx = 0.5
 let zoomAnchorRy = 0.5
 
 function flashHud(msg, ms = 1300) {
+  if (!msg) return
   hudText.value = msg
   if (hudTimer) clearTimeout(hudTimer)
   hudTimer = setTimeout(() => {
@@ -50,7 +64,6 @@ function applyThroughUiState(enabled) {
   const next = !!enabled
   if (clickThrough.value === next) return
   clickThrough.value = next
-  ctxMenu.open = false
   if (next) {
     flashHud(`鼠标穿透已开 · 按 ${throughHotkey.value} 切换 / 托盘可解除`, 2400)
   } else {
@@ -58,25 +71,9 @@ function applyThroughUiState(enabled) {
   }
 }
 
-async function setClickThrough(enabled) {
-  ctxMenu.open = false
-  const next = !!enabled
-  clickThrough.value = next
-  flashHud(
-    next ? `鼠标穿透已开 · 按 ${throughHotkey.value} 切换 / 托盘可解除` : '已解除鼠标穿透 ✓',
-    next ? 2400 : 1400,
-  )
-  try {
-    await invoke('pin_set_click_through', { enabled: next, alpha: null })
-  } catch {
-    flashHud('切换穿透失败')
-  }
-}
-
 async function markReady() {
   if (readySent) return
   readySent = true
-  loaded.value = true
   try {
     await invoke('pin_ready')
   } catch {}
@@ -87,14 +84,9 @@ const imgStyle = computed(() => ({
   filter: grayscale.value ? 'grayscale(1)' : 'none',
 }))
 
-const ctxMenuStyle = computed(() => {
-  const maxX = Math.max(4, (window.innerWidth || 160) - 166)
-  const maxY = Math.max(4, (window.innerHeight || 160) - 210)
-  return {
-    left: `${Math.max(4, Math.min(ctxMenu.x, maxX))}px`,
-    top: `${Math.max(4, Math.min(ctxMenu.y, maxY))}px`,
-  }
-})
+function dispatchPinCmd(cmd) {
+  invoke('pin_dispatch_cmd', { pinId: info.id || null, cmd }).catch(() => {})
+}
 
 async function flushZoom() {
   if (zoomInFlight) return
@@ -127,10 +119,6 @@ function queueZoomBy(factor, rx, ry) {
   flushZoom()
 }
 
-function stepZoomAnchored(factor, rx = 0.5, ry = 0.5) {
-  queueZoomBy(factor, rx, ry)
-}
-
 async function applyOpacity(nextAlpha) {
   opacity.value = Math.max(0.2, Math.min(1.0, Number(nextAlpha.toFixed(2))))
   try {
@@ -139,131 +127,199 @@ async function applyOpacity(nextAlpha) {
   flashHud(`透明度 ${Math.round(opacity.value * 100)}%`)
 }
 
-function toggleFlip() {
-  ctxMenu.open = false
-  flipX.value = !flipX.value
-  flashHud(flipX.value ? '水平镜像：开' : '水平镜像：关')
-}
-
-function toggleGrayscale() {
-  ctxMenu.open = false
-  grayscale.value = !grayscale.value
-  flashHud(grayscale.value ? '灰度明度：开' : '灰度明度：关')
-}
-
-async function resetView() {
-  ctxMenu.open = false
-  flipX.value = false
-  grayscale.value = false
-  zoom.value = 1
-  opacity.value = 1
-  pendingZoomFactor = 1
-  try {
-    await invoke('pin_set_opacity', { alpha: 1.0 })
-    await invoke('pin_reset_size')
-  } catch {}
-  flashHud('已重置 100%')
-}
-
-async function runAction(action) {
-  ctxMenu.open = false
-  try {
-    const res = await invoke('pin_action', { action })
-    if (!res?.ok) {
-      if (!res?.canceled) flashHud(res?.error || '操作失败')
-      return
-    }
-    if (action === 'copy') flashHud('已复制到剪贴板 ✓')
-    else if (action === 'save_to_picnest') flashHud('已入库 PicNest ✓')
-    else if (action === 'save_as') flashHud('已保存 ✓')
-  } catch {
-    flashHud('操作失败')
-  }
-}
-
 function closePin() {
-  ctxMenu.open = false
-  invoke('pin_action', { action: 'close' }).catch(() => {})
-}
-
-function closeAllPins() {
-  ctxMenu.open = false
-  invoke('pin_close_all').catch(() => {})
+  dispatchPinCmd('close')
 }
 
 function detachDragListeners() {
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('mouseup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerCancel)
+  window.removeEventListener('blur', onWindowBlur)
+  penDeltaInFlight = false
+  penMoveDoneTs = 0
+  dragCursorActive = false
 }
 
-async function finishDrag() {
+async function sendPenAnchorDelta(dx, dy, mySeq) {
+  if (penDeltaInFlight) return
+  penDeltaInFlight = true
+  try {
+    const res = await invoke('pin_drag_delta', { dx, dy }).catch(() => null)
+    penMoveDoneTs = performance.now()
+    if (mySeq === dragSeq && res?.cursorActive) {
+      dragCursorActive = true
+    }
+  } finally {
+    penDeltaInFlight = false
+  }
+}
+
+async function finishDrag(reason = 'unknown') {
+  if (!isDragging.value && !dragBeginPromise) return
+  if (didMoveDuringDrag) lastDragMovedAt = Date.now()
+  isDragging.value = false
+  dragTracksLbutton = false
+  dragSeq += 1
+  const capEl = dragCaptureEl
+  const capPid = dragPointerId
   detachDragListeners()
+  dragCaptureEl = null
+  dragPointerId = -1
+  dragIsPen = false
+  didMoveDuringDrag = false
+  try {
+    if (capEl && capPid >= 0 && capEl.hasPointerCapture?.(capPid)) {
+      capEl.releasePointerCapture(capPid)
+    }
+  } catch {}
   const pendingBegin = dragBeginPromise
   dragBeginPromise = null
   if (pendingBegin) {
     try {
       const res = await pendingBegin
-      if (res && !res.dragging) {
-        isDragging.value = false
-        dragTracksLbutton = false
-        dragPointerId = -1
-        return
-      }
+      if (res && !res.dragging) return
     } catch {}
   }
   try {
-    await invoke('pin_drag_end')
+    await invoke('pin_drag_end', { reason })
   } catch {}
-  isDragging.value = false
-  dragTracksLbutton = false
-  dragPointerId = -1
 }
 
 function onWindowPointerMove(e) {
-  if (!isDragging.value || dragTracksLbutton) return
+  if (!isDragging.value) return
   if (typeof e?.pointerId === 'number' && dragPointerId >= 0 && e.pointerId !== dragPointerId) return
-  if (Date.now() - dragStartMs < 140) return
-  if (e.buttons === 0 && (typeof e.pressure !== 'number' || e.pressure === 0)) {
-    finishDrag()
+  if (dragIsPen && !dragTracksLbutton && Date.now() - dragStartMs >= 60) {
+    if (e.buttons === 0 && (typeof e.pressure !== 'number' || e.pressure === 0)) {
+      finishDrag('hover_release')
+      return
+    }
+  }
+  if (dragIsPen) {
+    const cx = Number(e?.clientX)
+    const cy = Number(e?.clientY)
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      const errX = cx - penAnchorClientX
+      const errY = cy - penAnchorClientY
+      if (Math.abs(errX) >= 2 || Math.abs(errY) >= 2) {
+        didMoveDuringDrag = true
+      }
+      const penContact = e.buttons !== 0 || (typeof e.pressure === 'number' && e.pressure > 0)
+      const evNow = penUseEventTs && Number.isFinite(Number(e?.timeStamp)) && Number(e.timeStamp) > 0
+        ? Number(e.timeStamp) + penTsOffset
+        : performance.now()
+      if (!dragCursorActive && penContact && !penDeltaInFlight && evNow > penMoveDoneTs) {
+        const dpr = Math.max(1, window.devicePixelRatio || 1)
+        const dx = Math.round(errX * dpr)
+        const dy = Math.round(errY * dpr)
+        if (dx !== 0 || dy !== 0) {
+          sendPenAnchorDelta(dx, dy, dragSeq)
+        }
+      }
+    }
+    return
+  }
+  const sx = Number(e?.screenX)
+  const sy = Number(e?.screenY)
+  if (Number.isFinite(sx) && Number.isFinite(sy)) {
+    if (sx !== lastScreenX || sy !== lastScreenY) {
+      lastScreenX = sx
+      lastScreenY = sy
+      didMoveDuringDrag = true
+    }
   }
 }
 
 function onWindowPointerUp(e) {
   if (!isDragging.value) return
   if (typeof e?.pointerId === 'number' && dragPointerId >= 0 && e.pointerId !== dragPointerId) return
-  finishDrag()
+  finishDrag(e?.type || 'pointerup')
 }
 
-function startDrag(e) {
+function onWindowPointerCancel(e) {
+  if (!isDragging.value) return
+  if (typeof e?.pointerId === 'number' && dragPointerId >= 0 && e.pointerId !== dragPointerId) return
+  finishDrag('pointercancel')
+}
+
+function onWindowBlur() {
+  if (isDragging.value && dragIsPen) {
+    finishDrag('blur')
+  }
+}
+
+function startDrag(e, fromMouseFallback = false) {
+  if (fromMouseFallback && Date.now() - lastPointerDownMs < 120) return
+  if (!fromMouseFallback) lastPointerDownMs = Date.now()
   if (e.button === 2 || e.button === 5) return
-  if (e.pointerType === 'mouse' && e.button !== 0) return
+  if (fromMouseFallback && e.button !== 0) return
+  if (!fromMouseFallback && e.pointerType === 'mouse' && e.button !== 0) return
   e.preventDefault()
   if (isDragging.value) {
-    finishDrag()
+    finishDrag('restart_prev')
     return
   }
+  const isPen = !fromMouseFallback && (e.pointerType === 'pen' || e.pointerType === 'touch')
+  const dragAll = !!e.shiftKey
+  dragSeq += 1
+  const mySeq = dragSeq
   isDragging.value = true
   dragTracksLbutton = false
+  dragIsPen = isPen
+  dragCursorActive = false
+  penDeltaInFlight = false
+  penMoveDoneTs = 0
   dragStartMs = Date.now()
-  dragPointerId = e.pointerId
+  didMoveDuringDrag = false
+  lastScreenX = Number.isFinite(Number(e.screenX)) ? Number(e.screenX) : 0
+  lastScreenY = Number.isFinite(Number(e.screenY)) ? Number(e.screenY) : 0
+  penAnchorClientX = Number.isFinite(Number(e.clientX)) ? Number(e.clientX) : 0
+  penAnchorClientY = Number.isFinite(Number(e.clientY)) ? Number(e.clientY) : 0
+  const rawTs = Number(e?.timeStamp)
+  const nowTs = performance.now()
+  penUseEventTs = Number.isFinite(rawTs) && rawTs > 0 && Math.abs(nowTs - rawTs) < 500
+  penTsOffset = penUseEventTs ? nowTs - rawTs : 0
+  dragPointerId = !fromMouseFallback && typeof e.pointerId === 'number' ? e.pointerId : -1
+  dragCaptureEl = !fromMouseFallback ? e.currentTarget || null : null
+  if (dragCaptureEl && dragPointerId >= 0) {
+    try {
+      dragCaptureEl.setPointerCapture?.(dragPointerId)
+    } catch {}
+  }
   window.addEventListener('pointermove', onWindowPointerMove, { passive: true })
   window.addEventListener('pointerup', onWindowPointerUp)
-  const p = invoke('pin_drag_begin')
+  window.addEventListener('mouseup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerCancel)
+  window.addEventListener('blur', onWindowBlur)
+  const p = invoke('pin_drag_begin', { isPen, dragAll })
     .then((res) => {
+      if (mySeq !== dragSeq) return res
       if (!res?.ok || !res.dragging) {
         isDragging.value = false
         dragTracksLbutton = false
+        dragIsPen = false
         detachDragListeners()
+        dragCaptureEl = null
+        dragPointerId = -1
       } else {
         isDragging.value = true
         dragTracksLbutton = !!res.tracksLbutton
+        if (Number(res.groupCount) > 1) {
+          flashHud(`联动拖动全部 ${res.groupCount} 张贴图`, 1200)
+        }
       }
       return res
     })
     .catch(() => {
-      isDragging.value = false
-      dragTracksLbutton = false
-      detachDragListeners()
+      if (mySeq === dragSeq) {
+        isDragging.value = false
+        dragTracksLbutton = false
+        dragIsPen = false
+        detachDragListeners()
+        dragCaptureEl = null
+        dragPointerId = -1
+      }
       return null
     })
   dragBeginPromise = p
@@ -271,25 +327,44 @@ function startDrag(e) {
 
 function onPointerDown(e) {
   if (e.button === 2) return
-  if (ctxMenu.open) ctxMenu.open = false
   if (clickThrough.value) return
-  if (e.target.closest?.('.pin-bar, .pin-ctx')) return
-  startDrag(e)
+  startDrag(e, false)
+}
+
+function onMouseDownFallback(e) {
+  if (e.button === 2 || clickThrough.value) return
+  if (e.button !== 0 || Date.now() - lastPointerDownMs < 120 || isDragging.value) return
+  startDrag(e, true)
+}
+
+function onRootPointerEnter() {
+  if (clickThrough.value || isDragging.value) return
+  invoke('pin_bar_hover', { active: true }).catch(() => {})
+}
+
+function onRootPointerLeave() {
+  invoke('pin_bar_hover', { active: false }).catch(() => {})
+}
+
+function onDoubleClick() {
+  if (didMoveDuringDrag || Date.now() - lastDragMovedAt < 350) return
+  closePin()
 }
 
 function onContextMenu(e) {
   e.preventDefault()
   if (isDragging.value) {
-    finishDrag()
+    finishDrag('contextmenu')
     return
   }
-  ctxMenu.x = e.clientX
-  ctxMenu.y = e.clientY
-  ctxMenu.open = true
+  if (clickThrough.value) return
+  invoke('pin_menu_open', {
+    clientX: Number(e?.clientX) || 0,
+    clientY: Number(e?.clientY) || 0,
+  }).catch(() => {})
 }
 
 function onWheel(e) {
-  ctxMenu.open = false
   if (e.altKey) {
     const step = e.deltaY < 0 ? 0.07 : -0.07
     applyOpacity(opacity.value + step)
@@ -305,11 +380,7 @@ function onKeyDown(e) {
   if (e.key === 'Escape') {
     e.preventDefault()
     if (isDragging.value) {
-      finishDrag()
-      return
-    }
-    if (ctxMenu.open) {
-      ctxMenu.open = false
+      finishDrag('escape')
       return
     }
     closePin()
@@ -319,22 +390,22 @@ function onKeyDown(e) {
     const k = String(e.key || '').toLowerCase()
     if (k === 'h') {
       e.preventDefault()
-      toggleFlip()
+      dispatchPinCmd('flip')
       return
     }
     if (k === 'g') {
       e.preventDefault()
-      toggleGrayscale()
+      dispatchPinCmd('grayscale')
       return
     }
     if (k === 't') {
       e.preventDefault()
-      setClickThrough(!clickThrough.value)
+      dispatchPinCmd('through')
       return
     }
     if (k === '0' || k === '1') {
       e.preventDefault()
-      resetView()
+      dispatchPinCmd('reset')
       return
     }
   }
@@ -342,17 +413,17 @@ function onKeyDown(e) {
     const lk = String(e.key || '').toLowerCase()
     if (lk === 'c') {
       e.preventDefault()
-      runAction('copy')
+      dispatchPinCmd('copy')
       return
     }
     if (lk === 's') {
       e.preventDefault()
-      runAction('save_as')
+      dispatchPinCmd('save_as')
       return
     }
     if (e.key === 'Enter') {
       e.preventDefault()
-      runAction('save_to_picnest')
+      dispatchPinCmd('save_to_picnest')
     }
   }
 }
@@ -373,14 +444,31 @@ onMounted(async () => {
   }).catch(() => {})
   listen('picnest:pin-drag-state', (ev) => {
     const dragging = !!ev?.payload?.dragging
-    isDragging.value = dragging
-    dragTracksLbutton = dragging && !!ev?.payload?.tracksLbutton
-    if (!dragging) {
-      detachDragListeners()
-      dragPointerId = -1
+    if (dragging) {
+      if (isDragging.value) {
+        dragTracksLbutton = !!ev?.payload?.tracksLbutton
+      }
+      return
     }
+    isDragging.value = false
+    dragTracksLbutton = false
+    detachDragListeners()
+    dragPointerId = -1
+    dragCaptureEl = null
+    dragIsPen = false
+    didMoveDuringDrag = false
   }).then((fn) => {
     unlistenDragState = fn
+  }).catch(() => {})
+  listen('picnest:pin-view-state', (ev) => {
+    const p = ev?.payload || {}
+    if (typeof p.flipX === 'boolean') flipX.value = p.flipX
+    if (typeof p.grayscale === 'boolean') grayscale.value = p.grayscale
+    if (Number.isFinite(Number(p.opacity))) opacity.value = Number(p.opacity)
+    if (typeof p.clickThrough === 'boolean') applyThroughUiState(p.clickThrough)
+    if (p.hud) flashHud(String(p.hud))
+  }).then((fn) => {
+    unlistenViewState = fn
   }).catch(() => {})
   try {
     const res = await invoke('pin_get_info')
@@ -393,6 +481,8 @@ onMounted(async () => {
     info.height = Math.max(40, Number(res.height || 200))
     info.scaleFactor = Number(res.scaleFactor || 1)
     info.pngUrl = String(res.pngUrl)
+    flipX.value = !!res.flipX
+    grayscale.value = !!res.grayscale
     if (res.throughHotkey) throughHotkey.value = String(res.throughHotkey)
     if (Number.isFinite(Number(res.opacity))) opacity.value = Number(res.opacity)
     if (res.clickThrough) applyThroughUiState(true)
@@ -407,6 +497,7 @@ onBeforeUnmount(() => {
   if (typeof unlistenThrough === 'function') unlistenThrough()
   if (typeof unlistenThroughHotkey === 'function') unlistenThroughHotkey()
   if (typeof unlistenDragState === 'function') unlistenDragState()
+  if (typeof unlistenViewState === 'function') unlistenViewState()
   if (hudTimer) clearTimeout(hudTimer)
 })
 </script>
@@ -416,7 +507,11 @@ onBeforeUnmount(() => {
     class="pin-root"
     :class="{ 'is-through': clickThrough }"
     @pointerdown="onPointerDown"
-    @dblclick.stop="closePin"
+    @mousedown="onMouseDownFallback"
+    @pointerenter="onRootPointerEnter"
+    @pointerleave="onRootPointerLeave"
+    @dragstart.prevent
+    @dblclick.stop="onDoubleClick"
     @wheel.prevent="onWheel"
     @contextmenu="onContextMenu"
   >
@@ -431,53 +526,7 @@ onBeforeUnmount(() => {
       @error="closePin"
     />
 
-    <!-- 悬停顶部极简功能条 -->
-    <div v-if="loaded && !clickThrough" class="pin-bar" @pointerdown.stop @dblclick.stop>
-      <button class="pb-btn" :class="{ on: flipX }" title="水平镜像 (H)" @click="toggleFlip">⇄</button>
-      <button class="pb-btn" :class="{ on: grayscale }" title="灰度观察 (G)" @click="toggleGrayscale">◐</button>
-      <button class="pb-btn txt" :class="{ on: clickThrough }" :title="`鼠标穿透描图 (T · 按 ${throughHotkey} 解除)`" @click="setClickThrough(true)">穿透</button>
-      <button class="pb-btn" title="降低透明度 (Alt+滚轮)" @click="applyOpacity(opacity - 0.12)">−</button>
-      <button class="pb-btn" title="提高透明度 (Alt+滚轮)" @click="applyOpacity(opacity + 0.12)">+</button>
-      <i class="pb-sep" />
-      <button class="pb-btn txt" title="复制 (Ctrl+C)" @click="runAction('copy')">复制</button>
-      <button class="pb-btn txt gold" title="入库 PicNest (Ctrl+Enter)" @click="runAction('save_to_picnest')">入库</button>
-      <button class="pb-btn close" title="关闭贴图 (Esc / 双击)" @click="closePin">✕</button>
-    </div>
-
     <div v-if="hudText" class="pin-hud">{{ hudText }}</div>
-
-    <!-- 右键快捷菜单 -->
-    <div v-if="ctxMenu.open && !clickThrough" class="pin-ctx" :style="ctxMenuStyle" @pointerdown.stop @dblclick.stop>
-      <button class="pm-item" @click="toggleFlip">
-        <span>水平镜像</span><b>{{ flipX ? '✓ H' : 'H' }}</b>
-      </button>
-      <button class="pm-item" @click="toggleGrayscale">
-        <span>灰度观察</span><b>{{ grayscale ? '✓ G' : 'G' }}</b>
-      </button>
-      <button class="pm-item" @click="setClickThrough(true)">
-        <span>鼠标穿透描图</span><b>T</b>
-      </button>
-      <button class="pm-item" @click="resetView">
-        <span>重置 100%</span><b>0</b>
-      </button>
-      <div class="pm-sep" />
-      <button class="pm-item" @click="runAction('copy')">
-        <span>复制图片</span><b>Ctrl+C</b>
-      </button>
-      <button class="pm-item" @click="runAction('save_to_picnest')">
-        <span>入库 PicNest</span><b>Ctrl+↵</b>
-      </button>
-      <button class="pm-item" @click="runAction('save_as')">
-        <span>另存为 PNG…</span><b>Ctrl+S</b>
-      </button>
-      <div class="pm-sep" />
-      <button class="pm-item danger" @click="closePin">
-        <span>关闭此贴图</span><b>Esc</b>
-      </button>
-      <button class="pm-item danger" @click="closeAllPins">
-        <span>关闭全部贴图</span><b />
-      </button>
-    </div>
   </div>
 </template>
 
@@ -508,72 +557,6 @@ onBeforeUnmount(() => {
   pointer-events: none;
   transition: transform 0.12s ease, filter 0.12s ease;
 }
-
-.pin-bar {
-  position: fixed;
-  top: 6px;
-  right: 6px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px 5px;
-  border-radius: 7px;
-  background: rgba(18, 20, 24, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
-  opacity: 0;
-  transform: translateY(-3px);
-  transition: opacity 0.15s ease, transform 0.15s ease;
-  touch-action: none;
-  -webkit-user-drag: none;
-  cursor: default;
-}
-.pin-root:hover .pin-bar {
-  opacity: 1;
-  transform: translateY(0);
-}
-.pb-sep {
-  width: 1px;
-  height: 13px;
-  background: rgba(255, 255, 255, 0.16);
-  margin: 0 2px;
-}
-.pb-btn {
-  height: 21px;
-  min-width: 21px;
-  padding: 0 4px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: #dbe2ee;
-  font-size: 12px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.12s, color 0.12s;
-}
-.pb-btn.txt {
-  font-size: 11px;
-  padding: 0 6px;
-}
-.pb-btn:hover {
-  background: rgba(255, 255, 255, 0.16);
-  color: #fff;
-}
-.pb-btn.on {
-  background: rgba(79, 163, 255, 0.28);
-  color: #7cc0ff;
-}
-.pb-btn.gold {
-  color: #eec887;
-}
-.pb-btn.close:hover {
-  background: #e5484d;
-  color: #fff;
-}
-
 .pin-hud {
   position: fixed;
   left: 50%;
@@ -588,55 +571,5 @@ onBeforeUnmount(() => {
   font-size: 11px;
   white-space: nowrap;
   pointer-events: none;
-}
-
-.pin-ctx {
-  position: fixed;
-  z-index: 10;
-  width: 158px;
-  max-height: calc(100vh - 8px);
-  overflow-y: auto;
-  padding: 4px;
-  border-radius: 8px;
-  background: rgba(20, 22, 27, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  cursor: default;
-}
-.pm-item {
-  width: 100%;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: #e4e9f2;
-  font-size: 11.5px;
-  padding: 5px 8px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.pm-item b {
-  font-weight: 500;
-  font-size: 10.5px;
-  color: #8f98a8;
-  font-family: Consolas, monospace;
-}
-.pm-item:hover {
-  background: rgba(79, 163, 255, 0.22);
-  color: #fff;
-}
-.pm-item.danger:hover {
-  background: rgba(229, 72, 77, 0.28);
-  color: #ffb4b6;
-}
-.pm-sep {
-  height: 1px;
-  background: rgba(255, 255, 255, 0.1);
-  margin: 3px 4px;
 }
 </style>

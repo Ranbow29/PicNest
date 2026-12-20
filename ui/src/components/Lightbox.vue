@@ -515,8 +515,9 @@ onMounted(() => {
   window.addEventListener('resize', updateStageRect)
   nextTick(() => fitToWindow(true))
   window.addEventListener('keydown', onKey)
-  window.addEventListener('mousemove', onWinCropMove)
-  window.addEventListener('mouseup', onWinCropUp)
+  window.addEventListener('pointermove', onWinCropMove)
+  window.addEventListener('pointerup', onWinCropUp)
+  window.addEventListener('pointercancel', onWinCropUp)
   /* 调试探针：验证“滚轮打断入场动画”与拖拽性能指标 */
   window.__picViewer = () => ({
     scale: live.scale,
@@ -542,8 +543,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
-  window.removeEventListener('mousemove', onWinCropMove)
-  window.removeEventListener('mouseup', onWinCropUp)
+  window.removeEventListener('pointermove', onWinCropMove)
+  window.removeEventListener('pointerup', onWinCropUp)
+  window.removeEventListener('pointercancel', onWinCropUp)
   delete window.__picViewer
 })
 
@@ -672,7 +674,7 @@ async function saveTransform() {
       lib.viewer.rot = 0
       lib.viewer.flopX = false
       lib.viewer.fitNonce++
-      lib.layoutTick++
+      lib.bumpLayoutNow()
       stageDead.value = false
       nextTick(fitToWindow)
     }
@@ -721,7 +723,7 @@ function onVideoMeta() {
   const img = meta.value
   if (img && v.videoWidth && (!img.width || !img.height)) {
     img.width = v.videoWidth; img.height = v.videoHeight
-    lib.layoutTick++
+    lib.bumpLayout()
   }
   v.volume = vid.value.vol
   v.muted = vid.value.muted
@@ -918,7 +920,7 @@ async function saveTextNow(force = false) {
           const hit = (t?.results || [])[0]
           if (hit?.thumbnail_path && textState.value === st) {
             img.thumbnail_path = hit.thumbnail_path
-            lib.layoutTick++
+            lib.bumpLayout()
           }
         }).catch(() => {})
       }
@@ -1099,7 +1101,9 @@ function ratioChip(key) {
   clampCrop()
 }
 
+let cropPointerId = -1
 function cropPointerDown(e) {
+  if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return
   /* 实时矩形：手动拖窗/任何漂移后旧快照会让整层错位（看着在框上、坐标已偏） */
   layerRect.value = imgEl.value?.getBoundingClientRect() || null
   const L = layerRect.value
@@ -1108,12 +1112,16 @@ function cropPointerDown(e) {
   const h = handleAt(e)
   if (h) {
     cropAction.value = 'resize'; activeHandle.value = h
+    cropPointerId = typeof e.pointerId === 'number' ? e.pointerId : -1
+    if (cropPointerId >= 0) { try { cropLayer.value?.setPointerCapture?.(cropPointerId) } catch {} }
     return
   }
   if (e.clientX < L.left || e.clientX > L.right || e.clientY < L.top || e.clientY > L.bottom) return
   if (insideRect(e)) {
     cropAction.value = 'move'
     dragOff.value = { x: (e.clientX - L.left) - crop.value.x, y: (e.clientY - L.top) - crop.value.y }
+    cropPointerId = typeof e.pointerId === 'number' ? e.pointerId : -1
+    if (cropPointerId >= 0) { try { cropLayer.value?.setPointerCapture?.(cropPointerId) } catch {} }
   }
   /* 无 draw：裁剪 = 拖动初始就有的框（用户规格），误触阴影区不再清空选区 */
 }
@@ -1149,10 +1157,26 @@ function cropPointerMove(e) {
     clampCrop()
   }
 }
-function cropPointerUp() { cropAction.value = null }
-/* 全局跟踪：鼠标超出图片/裁剪层也不丢事件（工作区概念），由 onMounted/onBeforeUnmount 管理生命周期 */
-function onWinCropMove(e) { if (cropAction.value) cropPointerMove(e) }
-function onWinCropUp() { if (cropAction.value) cropPointerUp() }
+function cropPointerUp() {
+  try {
+    if (cropPointerId >= 0 && cropLayer.value?.hasPointerCapture?.(cropPointerId)) {
+      cropLayer.value.releasePointerCapture(cropPointerId)
+    }
+  } catch {}
+  cropPointerId = -1
+  cropAction.value = null
+}
+/* 全局跟踪：鼠标/数位笔超出图片/裁剪层也不丢事件（工作区概念），由 onMounted/onBeforeUnmount 管理生命周期 */
+function onWinCropMove(e) {
+  if (!cropAction.value) return
+  if (cropPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== cropPointerId) return
+  cropPointerMove(e)
+}
+function onWinCropUp(e) {
+  if (!cropAction.value) return
+  if (e && cropPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== cropPointerId) return
+  cropPointerUp()
+}
 
 async function applyCrop() {
   cropAsk.value = false
@@ -1180,7 +1204,7 @@ async function applyCrop() {
       nextTick(fitToWindow)
       /* toast 独立于裁剪条（crop-bar 随 cropMode 消失，曾把成功消息一起带走） */
       cropNote.value = `已裁切 ✓ ${r.width}×${r.height} 已入库（原图已备份）`
-      lib.layoutTick++
+      lib.bumpLayoutNow()
       lib.fillAllThumbsInBackground()
     } else {
       cropNote.value = r?.error || '裁切失败'
@@ -1326,7 +1350,7 @@ function onKey(e) {
     <!-- 专业裁切层：覆盖在图片上（外部压暗 + 三分网格 + 手柄） -->
     <div v-if="lib.viewer.cropMode && layerRect" ref="cropLayer" class="crop-layer"
          :style="{ left: layerRect.left + 'px', top: layerRect.top + 'px', width: layerRect.width + 'px', height: layerRect.height + 'px' }"
-         @mousedown.prevent="cropPointerDown"
+         @pointerdown.prevent="cropPointerDown"
     >
       <div v-if="crop" class="crop-shade" :style="{ clipPath: `polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${crop.x}px ${crop.y}px, ${crop.x}px ${crop.y + crop.h}px, ${crop.x + crop.w}px ${crop.y + crop.h}px, ${crop.x + crop.w}px ${crop.y}px, ${crop.x}px ${crop.y}px)` }" />
       <div v-if="crop" class="crop-box" :style="{ left: crop.x + 'px', top: crop.y + 'px', width: crop.w + 'px', height: crop.h + 'px' }">
@@ -1621,10 +1645,10 @@ function onKey(e) {
 .text-note { color: #c25a4d; font-size: 12px; }
 
 /* 专业裁切层：选区外保留平移（grab），选区内 move，手柄 resize */
-.crop-layer { position: fixed; z-index: 30; cursor: grab; }
+.crop-layer { position: fixed; z-index: 30; cursor: grab; touch-action: none; }
 .crop-layer:active { cursor: grabbing; }
 .crop-shade { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); }
-.crop-box { position: absolute; border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.4); cursor: move; }
+.crop-box { position: absolute; border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.4); cursor: move; touch-action: none; }
 .grid-line { position: absolute; background: rgba(255, 255, 255, 0.35); pointer-events: none; }
 .grid-line.v { top: 0; bottom: 0; width: 1px; }
 .grid-line.h { left: 0; right: 0; height: 1px; }
@@ -1666,7 +1690,7 @@ function onKey(e) {
 }
 .ask-card {
   display: flex; flex-direction: column; gap: 8px;
-  min-width: 300px; padding: 16px 16px 14px; border-radius: 16px;
+  min-width: 300px; padding: 16px 16px 14px; border-radius: var(--radius-dialog);
   background: var(--panel-strong); border: 1px solid var(--border);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
   animation: pop 0.16s ease;

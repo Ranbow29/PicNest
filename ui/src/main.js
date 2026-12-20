@@ -12,6 +12,18 @@ function isCaptureWindow() {
   return hs.get('mode') === 'capture'
 }
 
+function isPinMenuWindow() {
+  if (typeof window === 'undefined') return false
+  const winLabel = String(window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label || '')
+  return winLabel === 'pinmenu'
+}
+
+function isPinBarWindow() {
+  if (typeof window === 'undefined') return false
+  const winLabel = String(window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label || '')
+  return winLabel === 'pinbar'
+}
+
 function isPinWindow() {
   if (typeof window === 'undefined') return false
   const winLabel = String(window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label || '')
@@ -26,6 +38,14 @@ function isPinWindow() {
 if (isCaptureWindow()) {
   import('./components/CaptureOverlay.vue').then(({ default: CaptureOverlay }) => {
     createApp(CaptureOverlay).mount('#app')
+  })
+} else if (isPinMenuWindow()) {
+  import('./components/PinMenu.vue').then(({ default: PinMenu }) => {
+    createApp(PinMenu).mount('#app')
+  })
+} else if (isPinBarWindow()) {
+  import('./components/PinBar.vue').then(({ default: PinBar }) => {
+    createApp(PinBar).mount('#app')
   })
 } else if (isPinWindow()) {
   import('./components/PinOverlay.vue').then(({ default: PinOverlay }) => {

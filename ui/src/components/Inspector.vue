@@ -166,7 +166,7 @@ function filterByPaletteColor(color) {
   } else {
     c.value = rgb; c.on = true; c.gray = false
   }
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 
 /* 文件夹移动（单选） */

@@ -54,18 +54,20 @@ pub(crate) fn open_read_conn(db_path: &Path) -> Result<rusqlite::Connection, Str
 
 /// 只读连接池：每次请求新建连接（open + PRAGMA）在快路径上是固定开销，
 /// 实测 15 张图的目录也要 20ms 量级。池化后省掉这一段。
-static READ_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<rusqlite::Connection>>> =
-    std::sync::OnceLock::new();
+/// 按 db_path 分桶：池里的连接是绑死某个库文件的，串用会读到别的库。
+static READ_POOL: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<rusqlite::Connection>>>,
+> = std::sync::OnceLock::new();
 
 pub(crate) fn with_read_conn<T>(
     db_path: &Path,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    let pool = READ_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let pool = READ_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     // 只在取/还连接时持锁，查询期间不占锁，否则并发请求会全部串行排队
     let reused = {
         let mut guard = pool.lock().map_err(|e| e.to_string())?;
-        guard.pop()
+        guard.get_mut(db_path).and_then(|list| list.pop())
     };
     let conn = match reused {
         Some(c) => c,
@@ -78,11 +80,81 @@ pub(crate) fn with_read_conn<T>(
     };
     let out = f(&conn);
     if let Ok(mut guard) = pool.lock() {
-        if guard.len() < 4 {
-            guard.push(conn);
+        let list = guard.entry(db_path.to_path_buf()).or_default();
+        if list.len() < 4 {
+            list.push(conn);
         }
     }
     out
+}
+
+/// 命令层路径白名单：只允许读写已登记图库根内的路径。
+/// 目标可能尚不存在（新建文件夹、裁切另存），所以规范化到最近的已存在祖先再把剩余段拼回去。
+/// 纵深防御：这些命令本应只由前端对库内文件调用，一旦渲染层出现注入点，
+/// 没有这层校验就等于任意路径读写。
+pub(crate) fn library_scoped_path(db_path: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("路径为空或包含非法字符".to_string());
+    }
+    let raw_path = Path::new(raw);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("路径不允许包含上级目录段".to_string());
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = raw_path.to_path_buf();
+    let base = loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(found) => break found,
+            Err(_) => {
+                let name = probe
+                    .file_name()
+                    .ok_or_else(|| "路径无法解析".to_string())?
+                    .to_os_string();
+                tail.push(name);
+                if !probe.pop() {
+                    return Err("路径无法解析".to_string());
+                }
+            }
+        }
+    };
+    let mut target = base;
+    for name in tail.into_iter().rev() {
+        target.push(name);
+    }
+    let roots = with_read_conn(db_path, |conn| {
+        let mut stmt = conn.prepare("SELECT path FROM folders").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?)
+    })?;
+    let registered = roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|root| target.starts_with(&root))
+            .unwrap_or(false)
+    });
+    if !registered {
+        return Err("仅允许操作已登记图库内的路径".to_string());
+    }
+    Ok(strip_verbatim_prefix(&target))
+}
+
+/// Windows 的 canonicalize 会返回 `\\?\D:\...` / `\\?\UNC\server\share` 这类逐字路径，
+/// 交给下游就是灾难：库里存的是普通盘符路径，带前缀的路径在
+/// `WHERE file_path = ?` / 缩略图哈希 / 目录匹配里全都命中 0 行。
+/// 校验用逐字形式（两边都 canonicalize 过），返回值必须还原成普通形式。
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(plain) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(plain);
+    }
+    path.to_path_buf()
 }
 
 #[tauri::command]
@@ -1286,11 +1358,25 @@ pub async fn image_opened(file_path: String, state: State<'_, AppState>) -> Resu
 // delete_dir 已迁移至 trash_ops 模块（对齐图巢内部回收站 + 清空进系统回收站）
 
 #[tauri::command]
-pub async fn mkdir(parent_path: String, name: String) -> Result<String, String> {
+pub async fn mkdir(parent_path: String, name: String, state: State<'_, AppState>) -> Result<String, String> {
     // 从主线程卸下来：sync 命令跑在 [main]（已由 CmdTimer 的线程名实证），
     // 任何磁盘/DB 重活都会直接堵住窗口消息泵 → 输入延迟。
+    let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let target = Path::new(&parent_path).join(&name);
+        let trimmed = name.trim();
+        let name_path = Path::new(trimmed);
+        /* name 必须是单个目录名：join 遇到绝对路径会直接顶掉 parent_path，
+           遇到 ..\.. 能跳出库根，所以这里先按名字本身拦掉。 */
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || name_path.is_absolute()
+            || name_path.components().count() != 1
+        {
+            return Err("文件夹名无效".to_string());
+        }
+        let joined = Path::new(&parent_path).join(trimmed);
+        let target = library_scoped_path(&db_path, &joined.to_string_lossy())?;
         std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         Ok(target.to_string_lossy().to_string())
     })
@@ -2091,13 +2177,13 @@ pub async fn generate_thumbnails_batch(
                             let psd_cached = thumbs_dir.join(format!("psd-{}.webp", hash));
                             if psd_cached.exists() {
                                 if let Ok(img) = image::open(&psd_cached) {
-                                    let thumb = img.resize(400, 400, image::imageops::FilterType::Triangle);
+                                    let thumb = resize_smart(&img, 400, 400, has_visible_alpha(&img));
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &hash);
                                 }
                             }
                             if existing_thumb(&thumbs_dir, &hash).is_none() {
                                 if let Some(img) = extract_psd_image(p) {
-                                    let thumb = img.resize(400, 400, image::imageops::FilterType::Triangle);
+                                    let thumb = resize_smart(&img, 400, 400, has_visible_alpha(&img));
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &hash);
                                 }
                             }
@@ -2105,7 +2191,7 @@ pub async fn generate_thumbnails_batch(
                             let poster = thumbs_dir.join(format!("{}-q80.jpg", hash));
                             let _ = extract_video_poster(p, &poster);
                         } else if let Ok(img) = image::open(p) {
-                            let thumb = img.resize(400, 400, image::imageops::FilterType::Triangle);
+                            let thumb = resize_smart(&img, 400, 400, has_visible_alpha(&img));
                             let _ = save_thumb_smart(&thumb, &thumbs_dir, &hash);
                         }
                     }
@@ -2180,8 +2266,60 @@ fn has_visible_alpha(img: &image::DynamicImage) -> bool {
     if !img.color().has_alpha() {
         return false;
     }
-    let rgba = img.to_rgba8();
-    rgba.pixels().any(|p| p[3] < 250)
+    match img {
+        image::DynamicImage::ImageRgba8(buf) => buf.as_raw().chunks_exact(4).any(|p| p[3] < 250),
+        image::DynamicImage::ImageLumaA8(buf) => buf.as_raw().chunks_exact(2).any(|p| p[1] < 250),
+        _ => img.to_rgba8().as_raw().chunks_exact(4).any(|p| p[3] < 250),
+    }
+}
+
+fn ext_can_have_alpha(ext: &str) -> bool {
+    !matches!(ext, "jpg" | "jpeg" | "jfif")
+}
+
+/// 缩略图缩放：对有透明像素的图做 premultiply → resize → unpremultiply，
+/// 避免透明区里藏着的脏 RGB（如黄块/黑底）在插值时渗入边缘。
+fn resize_smart(
+    img: &image::DynamicImage,
+    max_w: u32,
+    max_h: u32,
+    preserve_alpha: bool,
+) -> image::DynamicImage {
+    if !preserve_alpha {
+        return img.resize(max_w, max_h, image::imageops::FilterType::Triangle);
+    }
+    let mut rgba = img.to_rgba8();
+    for p in rgba.as_mut().chunks_exact_mut(4) {
+        let a = p[3];
+        if a == 0 {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+        } else if a < 255 {
+            let a32 = a as u32;
+            p[0] = ((p[0] as u32 * a32 + 127) / 255) as u8;
+            p[1] = ((p[1] as u32 * a32 + 127) / 255) as u8;
+            p[2] = ((p[2] as u32 * a32 + 127) / 255) as u8;
+        }
+    }
+    let mut out = image::DynamicImage::ImageRgba8(rgba)
+        .resize(max_w, max_h, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    for p in out.as_mut().chunks_exact_mut(4) {
+        let a = p[3];
+        if a == 0 {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+        } else if a < 255 {
+            let a32 = a as u32;
+            let half = a32 / 2;
+            p[0] = ((p[0] as u32 * 255 + half) / a32).min(255) as u8;
+            p[1] = ((p[1] as u32 * 255 + half) / a32).min(255) as u8;
+            p[2] = ((p[2] as u32 * 255 + half) / a32).min(255) as u8;
+        }
+    }
+    image::DynamicImage::ImageRgba8(out)
 }
 
 /// 无损 WebP（保留透明通道）。体积比 JPEG 大几倍，但只有“真透明”的图才会走这里。
@@ -2283,13 +2421,13 @@ pub async fn generate_display_thumbs_batch(
                             let psd_cached = thumbs_dir.join(format!("psd-{}.webp", hash));
                             if psd_cached.exists() {
                                 if let Ok(img) = image::open(&psd_cached) {
-                                    let thumb = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
+                                    let thumb = resize_smart(&img, 1024, 1024, has_visible_alpha(&img));
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &stem);
                                 }
                             }
                             if existing_thumb(&thumbs_dir, &stem).is_none() {
                                 if let Some(img) = extract_psd_image(p) {
-                                    let thumb = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
+                                    let thumb = resize_smart(&img, 1024, 1024, has_visible_alpha(&img));
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &stem);
                                 }
                             }
@@ -2301,7 +2439,7 @@ pub async fn generate_display_thumbs_batch(
                                 });
                             }
                         } else if let Ok(img) = image::open(p) {
-                            let thumb = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
+                            let thumb = resize_smart(&img, 1024, 1024, has_visible_alpha(&img));
                             let _ = save_thumb_smart(&thumb, &thumbs_dir, &stem);
                         }
                     }
@@ -2735,6 +2873,7 @@ pub async fn remove_root(
     let db = state.db.clone();
     let thumbs_dir = state.data_dir.join("cache").join("thumbs");
     tauri::async_runtime::spawn_blocking(move || {
+        let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
         let mut conn = db.lock().map_err(|e| e.to_string())?;
         let trash_imgs: i64 = conn
             .query_row(
@@ -2875,55 +3014,78 @@ fn psd_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
     serde_json::json!({ "ok": true, "path": preview_path.to_string_lossy().to_string() })
 }
 
+fn view_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
+    let p = Path::new(file_path);
+    if !p.exists() {
+        return serde_json::json!({ "ok": false, "error": "文件不存在" });
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "psd" || ext == "psb" {
+        return psd_preview_inner(file_path, data_dir);
+    }
+
+    if let Ok((w, h)) = image::image_dimensions(p) {
+        if w <= 2400 && h <= 2400 {
+            return serde_json::json!({ "ok": true, "path": file_path });
+        }
+    }
+
+    let thumbs_dir = data_dir.join("cache").join("thumbs");
+    let _ = std::fs::create_dir_all(&thumbs_dir);
+    let hash = format!("{:x}", fnv1a_hash(file_path.as_bytes()));
+    let alpha_capable = ext_can_have_alpha(&ext);
+    let stem = if alpha_capable {
+        format!("{}-2048a", hash)
+    } else {
+        format!("{}-2048", hash)
+    };
+
+    if let Some(cached) = existing_thumb(&thumbs_dir, &stem) {
+        return serde_json::json!({ "ok": true, "path": cached.to_string_lossy().to_string() });
+    }
+    let old_view_webp = thumbs_dir.join(format!("view-{}.webp", hash));
+    if old_view_webp.exists() {
+        return serde_json::json!({ "ok": true, "path": old_view_webp.to_string_lossy().to_string() });
+    }
+
+    let Ok(img) = image::open(p) else {
+        return serde_json::json!({ "ok": true, "path": file_path });
+    };
+    let transparent = has_visible_alpha(&img);
+    let resized = resize_smart(&img, 2048, 2048, transparent);
+    let out = if transparent {
+        let p_out = thumbs_dir.join(format!("{}-lossless.webp", stem));
+        if !write_webp_lossless(&resized, &p_out) {
+            // 透明图写 WebP 失败时宁可回退原图，也绝不能强压成 JPEG 露出脏 RGB。
+            return serde_json::json!({ "ok": true, "path": file_path });
+        }
+        p_out
+    } else {
+        let p_out = thumbs_dir.join(format!("{}-q80.jpg", stem));
+        if !save_thumb_jpeg(&resized, &p_out) {
+            return serde_json::json!({ "ok": true, "path": file_path });
+        }
+        p_out
+    };
+    if alpha_capable {
+        let _ = std::fs::remove_file(thumbs_dir.join(format!("{}-2048-q80.jpg", hash)));
+    }
+    serde_json::json!({ "ok": true, "path": out.to_string_lossy().to_string() })
+}
+
 #[tauri::command]
 pub async fn view_preview(
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let p = Path::new(&file_path);
-        if !p.exists() {
-            return Ok(serde_json::json!({ "ok": false, "error": "文件不存在" }));
-        }
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "psd" || ext == "psb" {
-            return Ok(psd_preview_inner(&file_path, &data_dir));
-        }
-
-        if let Ok((w, h)) = image::image_dimensions(p) {
-            if w <= 2400 && h <= 2400 {
-                return Ok(serde_json::json!({ "ok": true, "path": file_path }));
-            }
-        }
-
-        let thumbs_dir = data_dir.join("cache").join("thumbs");
-        let _ = std::fs::create_dir_all(&thumbs_dir);
-        let hash = format!("{:x}", fnv1a_hash(file_path.as_bytes()));
-        let view_path = thumbs_dir.join(format!("{}-2048-q80.jpg", hash));
-        let old_view_webp = thumbs_dir.join(format!("view-{}.webp", hash));
-
-        if !view_path.exists() {
-            if old_view_webp.exists() {
-                return Ok(serde_json::json!({ "ok": true, "path": old_view_webp.to_string_lossy().to_string() }));
-            }
-            if let Ok(img) = image::open(p) {
-                let resized = img.resize(2048, 2048, image::imageops::FilterType::Triangle);
-                if !save_thumb_jpeg(&resized, &view_path) {
-                    return Ok(serde_json::json!({ "ok": true, "path": file_path }));
-                }
-            } else {
-                return Ok(serde_json::json!({ "ok": true, "path": file_path }));
-            }
-        }
-        Ok(serde_json::json!({ "ok": true, "path": view_path.to_string_lossy().to_string() }))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || Ok(view_preview_inner(&file_path, &data_dir)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3060,8 +3222,13 @@ pub async fn apply_transform(
 ) -> Result<serde_json::Value, String> {
     // 解码 + 旋转 + 重编码 + 写盘，几百毫秒到几秒：绝不能跑在主线程（会堵窗口消息泵）
     let db = state.db.clone();
+    let db_path = state.db_path.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let file_path = match library_scoped_path(&db_path, &file_path) {
+            Ok(scoped) => scoped.to_string_lossy().to_string(),
+            Err(error) => return Ok(serde_json::json!({ "ok": false, "error": error })),
+        };
         let p = Path::new(&file_path);
         if !p.exists() {
             return Ok(serde_json::json!({ "ok": false, "error": "文件不存在" }));
@@ -3149,7 +3316,12 @@ pub async fn crop_image(
 ) -> Result<serde_json::Value, String> {
     let data_dir = state.data_dir.clone();
     let db = state.db.clone();
+    let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let file_path = match library_scoped_path(&db_path, &file_path) {
+            Ok(scoped) => scoped.to_string_lossy().to_string(),
+            Err(error) => return Ok(serde_json::json!({ "ok": false, "error": error })),
+        };
         let conn = db.lock().ok();
         Ok(crop_image_sync(&file_path, &opts, &data_dir, conn.as_deref()))
     })
@@ -3240,7 +3412,12 @@ pub async fn crop_image_as(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let db = state.db.clone();
+    let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let file_path = match library_scoped_path(&db_path, &file_path) {
+            Ok(scoped) => scoped.to_string_lossy().to_string(),
+            Err(error) => return Ok(serde_json::json!({ "ok": false, "error": error })),
+        };
         let conn = db.lock().map_err(|e| e.to_string())?;
         Ok(crop_image_as_sync(&file_path, &opts, &conn))
     })
@@ -4137,9 +4314,11 @@ pub async fn cleanup_orphan_thumbs(
                 // 长后缀优先，否则 "-1024-q80.jpg" 会被 "-q80.jpg" 错切
                 let h = name
                     .strip_suffix("-1024-q80.jpg")
+                    .or_else(|| name.strip_suffix("-2048a-q80.jpg"))
                     .or_else(|| name.strip_suffix("-2048-q80.jpg"))
                     .or_else(|| name.strip_suffix("-q80.jpg"))
                     .or_else(|| name.strip_suffix("-1024-lossless.webp"))
+                    .or_else(|| name.strip_suffix("-2048a-lossless.webp"))
                     .or_else(|| name.strip_suffix("-lossless.webp"))
                     .or_else(|| name.strip_suffix(".webp"));
                 let Some(h) = h else { continue };
@@ -4169,12 +4348,14 @@ pub async fn cleanup_orphan_thumbs(
     .map_err(|e| e.to_string())?
 }
 
-pub(crate) const THUMB_VARIANTS: [(&str, &str); 8] = [
+pub(crate) const THUMB_VARIANTS: [(&str, &str); 10] = [
     ("", "-q80.jpg"),
     ("", "-lossless.webp"),
     ("", "-1024-q80.jpg"),
     ("", "-1024-lossless.webp"),
     ("", "-2048-q80.jpg"),
+    ("", "-2048a-q80.jpg"),
+    ("", "-2048a-lossless.webp"),
     ("", ".webp"),
     ("psd-", ".webp"),
     ("view-", ".webp"),
@@ -5146,6 +5327,20 @@ fn compute_palette_json_for_path(
     }
 }
 
+/// 色板并发上限：只吃一半核（2~6 线程），剩下的留给 WebView2 渲染与画师的其他软件。
+/// 拉满核数会让滚动掉帧，并发解码大图/PSD 时的内存峰值也会成倍抬高。
+/// OnceLock 复用线程池，避免每次调用重复创建线程。
+fn palette_pool() -> &'static Option<rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores / 2).clamp(2, 6))
+            .build()
+            .ok()
+    })
+}
+
 #[tauri::command]
 pub async fn build_palettes_step(
     folder_id: i64,
@@ -5184,7 +5379,7 @@ pub async fn build_palettes_step(
 
         let thumbs_dir = data_dir.join("cache").join("thumbs");
         use rayon::prelude::*;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+        let pool = palette_pool();
         let work = || {
             todo.par_iter()
                 .filter_map(|(fp, tp)| {
@@ -5194,8 +5389,8 @@ pub async fn build_palettes_step(
                 .collect::<Vec<(String, String)>>()
         };
         let computed = match pool {
-            Ok(p) => p.install(work),
-            Err(_) => work(),
+            Some(p) => p.install(work),
+            None => work(),
         };
 
         let count = computed.len();
@@ -5290,7 +5485,7 @@ pub async fn get_palettes(
 
             if !cached_only.is_empty() {
                 use rayon::prelude::*;
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+                let pool = palette_pool();
                 let work = || {
                     cached_only
                         .par_iter()
@@ -5306,8 +5501,8 @@ pub async fn get_palettes(
                         .collect::<Vec<(String, String)>>()
                 };
                 let to_save = match pool {
-                    Ok(p) => p.install(work),
-                    Err(_) => work(),
+                    Some(p) => p.install(work),
+                    None => work(),
                 };
                 for (fp, pal_json) in &to_save {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(pal_json) {
@@ -6023,6 +6218,10 @@ fn meta_export_inner(conn: &rusqlite::Connection, root_id: i64) -> Result<serde_
     let meta_file = meta_dir.join("meta.json");
     let pretty = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     let staged = crate::fs_ops::stage_write_new(&meta_file, pretty.as_bytes())?;
+    if let Err(error) = crate::fs_ops::verify_staged_temp(&staged) {
+        crate::fs_ops::cleanup_part(&staged.temp_path);
+        return Err(format!("元数据校验失败 {}: {error}", meta_file.display()));
+    }
     if let Err(error) = std::fs::rename(&staged.temp_path, &meta_file) {
         let rollback = crate::fs_ops::rollback_staged(&staged);
         return Err(format!(
@@ -6255,6 +6454,9 @@ pub async fn root_meta_save(root_id: i64, state: State<'_, AppState>) -> Result<
     let _timer = CmdTimer::new("root_meta_save");
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        /* 与重命名/移动共用同一把锁：导出 meta.json 期间不允许目录结构变动。
+           顺序必须是「先文件锁、后数据库锁」，与 add_folder_by_path 等保持一致，否则会死锁。 */
+        let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
         let conn = db.lock().map_err(|e| e.to_string())?;
         meta_export_inner(&conn, root_id)
     })
@@ -6266,6 +6468,7 @@ pub async fn root_meta_save(root_id: i64, state: State<'_, AppState>) -> Result<
 pub async fn root_meta_load(root_id: i64, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
         let mut conn = db.lock().map_err(|e| e.to_string())?;
         let res = meta_import_inner(&mut conn, root_id);
         if res.get("created").and_then(|v| v.as_bool()) == Some(false) {
@@ -6281,6 +6484,7 @@ pub async fn root_meta_load(root_id: i64, state: State<'_, AppState>) -> Result<
 pub async fn root_meta_ensure(root_id: i64, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
         let mut conn = db.lock().map_err(|e| e.to_string())?;
         let root_path: String = match conn.query_row("SELECT path FROM folders WHERE id = ?1", [root_id], |r| r.get(0)) {
             Ok(p) => p,
@@ -6522,10 +6726,16 @@ fn save_text_inner(
 }
 
 #[tauri::command]
-pub async fn read_text(file_path: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || read_text_inner(&file_path))
-        .await
-        .map_err(|e| e.to_string())
+pub async fn read_text(file_path: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match library_scoped_path(&db_path, &file_path) {
+            Ok(scoped) => read_text_inner(&scoped.to_string_lossy()),
+            Err(error) => serde_json::json!({ "ok": false, "error": error }),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6536,9 +6746,14 @@ pub async fn save_text(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let db = state.db.clone();
+    let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let scoped = match library_scoped_path(&db_path, &file_path) {
+            Ok(scoped) => scoped,
+            Err(error) => return serde_json::json!({ "ok": false, "error": error }),
+        };
         let conn = db.lock().ok();
-        save_text_inner(&file_path, &content, expected_mtime_ms, conn.as_deref())
+        save_text_inner(&scoped.to_string_lossy(), &content, expected_mtime_ms, conn.as_deref())
     })
     .await
     .map_err(|e| e.to_string())
@@ -6842,6 +7057,59 @@ mod tests {
         assert_eq!(normalize_query_window(20, 0), (20, 1));
         assert_eq!(normalize_query_window(0, 500_001), (0, 500_000));
         assert_eq!(normalize_query_window(0, 250_000), (0, 250_000));
+    }
+
+    #[test]
+    fn library_scoped_path_rejects_escapes_before_reading_the_database() {
+        let tmp = crate::testutil::TempDir::new("picnest_scoped_path");
+        let db_path = tmp.join("missing.db");
+        assert!(library_scoped_path(&db_path, "").is_err());
+        assert!(library_scoped_path(&db_path, "   ").is_err());
+        assert!(library_scoped_path(&db_path, "a\u{0}b").is_err());
+        let escape = tmp.join("library").join("..").join("outside.png");
+        assert!(library_scoped_path(&db_path, &escape.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn library_scoped_path_accepts_registered_paths_and_returns_plain_forms() {
+        let tmp = crate::testutil::TempDir::new("picnest_scoped_path_ok");
+        let root = tmp.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let existing = root.join("a.png");
+        std::fs::write(&existing, b"x").unwrap();
+        let db_path = tmp.join("test.db");
+        {
+            let conn = crate::db::init_db(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO folders (path) VALUES (?1)",
+                [root.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        /* 已存在文件：必须原样放行，且返回值不能带 \\?\ 前缀（下游要拿它去匹配库里的普通盘符路径） */
+        let resolved = library_scoped_path(&db_path, &existing.to_string_lossy()).unwrap();
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            resolved,
+            strip_verbatim_prefix(&std::fs::canonicalize(&existing).unwrap())
+        );
+
+        /* 尚不存在的子目录/新文件：规范化到最近已存在祖先后再把尾部拼回去 */
+        let pending = root.join("sub").join("new.txt");
+        let resolved_pending = library_scoped_path(&db_path, &pending.to_string_lossy()).unwrap();
+        assert!(!resolved_pending.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            resolved_pending,
+            strip_verbatim_prefix(&std::fs::canonicalize(&root).unwrap())
+                .join("sub")
+                .join("new.txt")
+        );
+
+        /* 库外路径照旧拦截 */
+        let outside = tmp.join("outside.png");
+        std::fs::write(&outside, b"y").unwrap();
+        assert!(library_scoped_path(&db_path, &outside.to_string_lossy()).is_err());
     }
 
     #[test]
@@ -7161,6 +7429,112 @@ mod tests {
         let img = image::DynamicImage::ImageRgb8(rgb);
         let out = save_thumb_smart(&img, dir.path(), "opq").expect("应该写出缩略图");
         assert!(out.to_string_lossy().ends_with("-q80.jpg"), "{}", out.display());
+    }
+
+    #[test]
+    fn view_preview_preserves_alpha_and_bypasses_stale_legacy_jpeg() {
+        let dir = crate::testutil::TempDir::new("picnest_view_preview_alpha");
+        let src_path = dir.join("dirty_alpha.png");
+        let mut rgba = image::RgbaImage::from_pixel(2500, 32, image::Rgba([255, 255, 0, 0]));
+        for y in 8..24 {
+            for x in 1000..1500 {
+                rgba.put_pixel(x, y, image::Rgba([10, 120, 220, 255]));
+            }
+        }
+        rgba.save(&src_path).expect("应写出测试 PNG");
+
+        let data_dir = dir.join("data");
+        let thumbs_dir = data_dir.join("cache").join("thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        let src_str = src_path.to_string_lossy().to_string();
+        let hash = format!("{:x}", fnv1a_hash(src_str.as_bytes()));
+        let stale_jpg = thumbs_dir.join(format!("{}-2048-q80.jpg", hash));
+        std::fs::write(&stale_jpg, b"stale-broken-jpeg").unwrap();
+
+        let res = view_preview_inner(&src_str, &data_dir);
+        assert_eq!(res["ok"], serde_json::json!(true), "res={res}");
+        let out_str = res["path"].as_str().expect("应返回预览路径");
+        assert!(
+            out_str.ends_with("-2048a-lossless.webp"),
+            "透明大图预览应走 -2048a-lossless.webp: {out_str}"
+        );
+        assert!(!stale_jpg.exists(), "旧的 -2048-q80.jpg 应被清理");
+
+        let out_img = image::open(out_str).expect("应能重新解码生成的 WebP");
+        assert!(out_img.color().has_alpha(), "输出 WebP 必须保留 alpha 通道");
+        assert!(out_img.width() <= 2048);
+        let corner = out_img.to_rgba8().get_pixel(0, 0).0;
+        assert_eq!(corner, [0, 0, 0, 0], "透明角像素不应泄漏黄色脏 RGB");
+    }
+
+    #[test]
+    fn view_preview_opaque_png_writes_2048a_jpeg() {
+        let dir = crate::testutil::TempDir::new("picnest_view_preview_opaque_png");
+        let src_path = dir.join("opaque.png");
+        let rgba = image::RgbaImage::from_pixel(2500, 32, image::Rgba([40, 80, 120, 255]));
+        rgba.save(&src_path).expect("应写出不透明 PNG");
+
+        let data_dir = dir.join("data");
+        let src_str = src_path.to_string_lossy().to_string();
+        let res = view_preview_inner(&src_str, &data_dir);
+        assert_eq!(res["ok"], serde_json::json!(true), "res={res}");
+        let out_str = res["path"].as_str().expect("应返回预览路径");
+        assert!(
+            out_str.ends_with("-2048a-q80.jpg"),
+            "不透明 PNG 大图预览应走 -2048a-q80.jpg: {out_str}"
+        );
+        assert!(Path::new(out_str).exists());
+    }
+
+    #[test]
+    fn view_preview_jpeg_reuses_legacy_2048_cache() {
+        let dir = crate::testutil::TempDir::new("picnest_view_preview_jpeg_reuse");
+        let src_path = dir.join("photo.jpg");
+        let rgb = image::RgbImage::from_pixel(2500, 32, image::Rgb([120, 90, 60]));
+        rgb.save(&src_path).expect("应写出测试 JPEG");
+
+        let data_dir = dir.join("data");
+        let thumbs_dir = data_dir.join("cache").join("thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        let src_str = src_path.to_string_lossy().to_string();
+        let hash = format!("{:x}", fnv1a_hash(src_str.as_bytes()));
+        let legacy_jpg = thumbs_dir.join(format!("{}-2048-q80.jpg", hash));
+        std::fs::write(&legacy_jpg, b"legacy-marker").unwrap();
+
+        let res = view_preview_inner(&src_str, &data_dir);
+        assert_eq!(res["ok"], serde_json::json!(true), "res={res}");
+        assert_eq!(
+            res["path"].as_str(),
+            Some(legacy_jpg.to_string_lossy().as_ref())
+        );
+        assert_eq!(std::fs::read(&legacy_jpg).unwrap(), b"legacy-marker");
+    }
+
+    #[test]
+    fn resize_smart_transparent_eliminates_dirty_alpha_bleed() {
+        let mut rgba = image::RgbaImage::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                if x < 4 {
+                    rgba.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+                } else {
+                    rgba.put_pixel(x, y, image::Rgba([255, 255, 0, 0]));
+                }
+            }
+        }
+        let img = image::DynamicImage::ImageRgba8(rgba);
+        let out = resize_smart(&img, 4, 4, true).into_rgba8();
+        for p in out.pixels() {
+            if p[3] == 0 {
+                assert_eq!(p.0, [0, 0, 0, 0], "全透明像素 RGB 应归零");
+            } else {
+                assert!(
+                    p[0] == p[1] && p[1] == p[2],
+                    "透明邻域脏黄色不应渗入白边: {:?}",
+                    p.0
+                );
+            }
+        }
     }
 
     /// 硬件友好度的底线：卡住的子进程必须被准点杀掉，不能留在后台吃 CPU

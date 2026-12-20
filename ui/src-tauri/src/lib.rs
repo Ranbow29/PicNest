@@ -114,6 +114,16 @@ fn apply_win32_window_icons(win: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_win32_window_icons(_win: &tauri::WebviewWindow) {}
 
+/// 将配置的初始窗口尺寸限制在当前主屏可用工作区的 92% 内，避免小屏或高分屏下边缘被任务栏遮挡。
+fn clamp_initial_window_size(desired_w: f64, desired_h: f64, work_w: f64, work_h: f64) -> (f64, f64) {
+    if !work_w.is_finite() || !work_h.is_finite() || work_w <= 0.0 || work_h <= 0.0 {
+        return (desired_w, desired_h);
+    }
+    let max_w = (work_w * 0.92).floor().max(1.0);
+    let max_h = (work_h * 0.92).floor().max(1.0);
+    (desired_w.min(max_w), desired_h.min(max_h))
+}
+
 /// 托盘点击 / “打开窗口”菜单项共用：显示、恢复并聚焦主窗。
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -300,7 +310,18 @@ pub fn run() {
             capture::pin_ready,
             capture::pin_drag_begin,
             capture::pin_drag_move,
+            capture::pin_drag_delta,
             capture::pin_drag_end,
+            capture::pin_drag_trace_batch,
+            capture::main_win_drag_begin,
+            capture::main_win_drag_delta,
+            capture::main_win_drag_end,
+            capture::pin_menu_open,
+            capture::pin_menu_close,
+            capture::pin_bar_hover,
+            capture::pin_bar_self_hover,
+            capture::pin_dispatch_cmd,
+            capture::pin_companion_get_state,
             capture::pin_zoom_by,
             capture::pin_reset_size,
             capture::pin_zoom_at,
@@ -323,6 +344,15 @@ pub fn run() {
             }
             let mut win_cfg = app.config().app.windows.first().cloned()
                 .ok_or_else(|| "missing main window config".to_string())?;
+            if let Ok(Some(monitor)) = app.primary_monitor() {
+                let sf = monitor.scale_factor().max(1.0);
+                let work = monitor.work_area().size;
+                let work_w = (work.width as f64) / sf;
+                let work_h = (work.height as f64) / sf;
+                let (w, h) = clamp_initial_window_size(win_cfg.width, win_cfg.height, work_w, work_h);
+                win_cfg.width = w;
+                win_cfg.height = h;
+            }
             // 2026-11-15 修复：裸 cargo build 不带 custom-protocol 时 tauri 内部 cfg(dev)
             // 恒为 true，release 也去加载 devUrl 5173（Vite 没起即 ERR_CONNECTION_REFUSED）。
             // Cargo.toml 已加 custom-protocol；开发热更改为 PICNEST_DEV=1 时显式把入口
@@ -470,4 +500,29 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::clamp_initial_window_size;
+
+    #[test]
+    fn keeps_desired_size_on_large_display() {
+        assert_eq!(clamp_initial_window_size(1600.0, 1000.0, 2048.0, 1232.0), (1600.0, 1000.0));
+    }
+
+    #[test]
+    fn clamps_height_on_1080p_work_area() {
+        assert_eq!(clamp_initial_window_size(1600.0, 1000.0, 1920.0, 1040.0), (1600.0, 956.0));
+    }
+
+    #[test]
+    fn clamps_both_axes_on_high_dpi_laptop() {
+        assert_eq!(clamp_initial_window_size(1600.0, 1000.0, 1536.0, 816.0), (1413.0, 750.0));
+    }
+
+    #[test]
+    fn ignores_invalid_work_area() {
+        assert_eq!(clamp_initial_window_size(1600.0, 1000.0, 0.0, -10.0), (1600.0, 1000.0));
+    }
 }

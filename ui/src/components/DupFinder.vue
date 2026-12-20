@@ -223,7 +223,7 @@ function thumbOf(file) {
   width: min(1080px, 94vw); height: min(84vh, 900px);
   display: flex; flex-direction: column;
   background: var(--panel-strong); backdrop-filter: blur(var(--blur)) saturate(1.1);
-  border: 1px solid var(--border); border-radius: 16px;
+  border: 1px solid var(--border); border-radius: var(--radius-dialog);
   box-shadow: var(--shadow-float);
   animation: df-in 0.18s var(--ease-overshoot);
   overflow: hidden;

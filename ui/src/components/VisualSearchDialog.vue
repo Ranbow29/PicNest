@@ -232,19 +232,29 @@ function resetBbox() {
 const cropDragging = ref(null) // null | 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e'
 let dragStartPos = { x: 0, y: 0 }
 let startBbox = [0, 0, 1, 1]
+let cropPointerId = -1
+let cropCaptureEl = null
 
 function startDrag(handle, e) {
+  if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return
   e.preventDefault()
   e.stopPropagation()
   cropDragging.value = handle
+  cropPointerId = typeof e.pointerId === 'number' ? e.pointerId : -1
+  cropCaptureEl = e.currentTarget || null
+  if (cropCaptureEl && cropPointerId >= 0) {
+    try { cropCaptureEl.setPointerCapture?.(cropPointerId) } catch {}
+  }
   dragStartPos = { x: e.clientX, y: e.clientY }
   startBbox = [...bbox.value]
-  window.addEventListener('mousemove', onDragMove)
-  window.addEventListener('mouseup', onDragEnd)
+  window.addEventListener('pointermove', onDragMove)
+  window.addEventListener('pointerup', onDragEnd)
+  window.addEventListener('pointercancel', onDragEnd)
 }
 
 function onDragMove(e) {
   if (!cropDragging.value || !cropContainerRef.value) return
+  if (cropPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== cropPointerId) return
   const rect = cropContainerRef.value.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
 
@@ -279,14 +289,26 @@ function onDragMove(e) {
   bbox.value = [bx, by, bw, bh]
 }
 
-function onDragEnd() {
+function onDragEnd(e) {
+  if (e && cropPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== cropPointerId) return
+  try {
+    if (cropCaptureEl && cropPointerId >= 0 && cropCaptureEl.hasPointerCapture?.(cropPointerId)) {
+      cropCaptureEl.releasePointerCapture(cropPointerId)
+    }
+  } catch {}
+  cropCaptureEl = null
+  cropPointerId = -1
+  const wasDragging = !!cropDragging.value
   cropDragging.value = null
-  window.removeEventListener('mousemove', onDragMove)
-  window.removeEventListener('mouseup', onDragEnd)
-  if (currentTask.value) {
-    currentTask.value.bbox = [...bbox.value]
+  window.removeEventListener('pointermove', onDragMove)
+  window.removeEventListener('pointerup', onDragEnd)
+  window.removeEventListener('pointercancel', onDragEnd)
+  if (wasDragging) {
+    if (currentTask.value) {
+      currentTask.value.bbox = [...bbox.value]
+    }
+    onBboxChanged()
   }
-  onBboxChanged()
 }
 
 function onBboxChanged() {
@@ -548,25 +570,45 @@ function onPreviewWheel(e) {
   previewZoom.value = Number(nextZoom.toFixed(2))
 }
 
+let previewPointerId = -1
+let previewCaptureEl = null
+
 function onPreviewMouseDown(e) {
-  if (e.button !== 0 || e.target.closest('button, .lightbox-dock, .lightbox-topbar')) return
+  if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return
+  if (e.target.closest('button, .lightbox-dock, .lightbox-topbar')) return
   e.preventDefault()
   isPreviewPanning.value = true
+  previewPointerId = typeof e.pointerId === 'number' ? e.pointerId : -1
+  previewCaptureEl = e.currentTarget || null
+  if (previewCaptureEl && previewPointerId >= 0) {
+    try { previewCaptureEl.setPointerCapture?.(previewPointerId) } catch {}
+  }
   previewPanStart = { x: e.clientX, y: e.clientY, tx: previewTx.value, ty: previewTy.value }
-  window.addEventListener('mousemove', onPreviewMouseMove)
-  window.addEventListener('mouseup', onPreviewMouseUp)
+  window.addEventListener('pointermove', onPreviewMouseMove)
+  window.addEventListener('pointerup', onPreviewMouseUp)
+  window.addEventListener('pointercancel', onPreviewMouseUp)
 }
 
 function onPreviewMouseMove(e) {
   if (!isPreviewPanning.value) return
+  if (previewPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== previewPointerId) return
   previewTx.value = previewPanStart.tx + (e.clientX - previewPanStart.x)
   previewTy.value = previewPanStart.ty + (e.clientY - previewPanStart.y)
 }
 
-function onPreviewMouseUp() {
+function onPreviewMouseUp(e) {
+  if (e && previewPointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== previewPointerId) return
+  try {
+    if (previewCaptureEl && previewPointerId >= 0 && previewCaptureEl.hasPointerCapture?.(previewPointerId)) {
+      previewCaptureEl.releasePointerCapture(previewPointerId)
+    }
+  } catch {}
+  previewCaptureEl = null
+  previewPointerId = -1
   isPreviewPanning.value = false
-  window.removeEventListener('mousemove', onPreviewMouseMove)
-  window.removeEventListener('mouseup', onPreviewMouseUp)
+  window.removeEventListener('pointermove', onPreviewMouseMove)
+  window.removeEventListener('pointerup', onPreviewMouseUp)
+  window.removeEventListener('pointercancel', onPreviewMouseUp)
 }
 
 function togglePreviewZoom() {
@@ -740,10 +782,12 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('wheel', onWindowWheel)
-  window.removeEventListener('mousemove', onDragMove)
-  window.removeEventListener('mouseup', onDragEnd)
-  window.removeEventListener('mousemove', onPreviewMouseMove)
-  window.removeEventListener('mouseup', onPreviewMouseUp)
+  window.removeEventListener('pointermove', onDragMove)
+  window.removeEventListener('pointerup', onDragEnd)
+  window.removeEventListener('pointercancel', onDragEnd)
+  window.removeEventListener('pointermove', onPreviewMouseMove)
+  window.removeEventListener('pointerup', onPreviewMouseUp)
+  window.removeEventListener('pointercancel', onPreviewMouseUp)
   if (cropDebounceTimer) { clearTimeout(cropDebounceTimer); cropDebounceTimer = null }
   if (dockHoverTimer) { clearTimeout(dockHoverTimer); dockHoverTimer = null }
   waterfallResizeObserver?.disconnect()
@@ -904,18 +948,18 @@ onBeforeUnmount(() => {
                       width: `${bbox[2] * 100}%`,
                       height: `${bbox[3] * 100}%`
                     }"
-                    @mousedown="startDrag('move', $event)"
+                    @pointerdown="startDrag('move', $event)"
                   >
                     <!-- 4 角手柄 -->
-                    <span class="handle nw" @mousedown="startDrag('nw', $event)" />
-                    <span class="handle ne" @mousedown="startDrag('ne', $event)" />
-                    <span class="handle sw" @mousedown="startDrag('sw', $event)" />
-                    <span class="handle se" @mousedown="startDrag('se', $event)" />
+                    <span class="handle nw" @pointerdown="startDrag('nw', $event)" />
+                    <span class="handle ne" @pointerdown="startDrag('ne', $event)" />
+                    <span class="handle sw" @pointerdown="startDrag('sw', $event)" />
+                    <span class="handle se" @pointerdown="startDrag('se', $event)" />
                     <!-- 4 边手柄 -->
-                    <span class="handle n" @mousedown="startDrag('n', $event)" />
-                    <span class="handle s" @mousedown="startDrag('s', $event)" />
-                    <span class="handle w" @mousedown="startDrag('w', $event)" />
-                    <span class="handle e" @mousedown="startDrag('e', $event)" />
+                    <span class="handle n" @pointerdown="startDrag('n', $event)" />
+                    <span class="handle s" @pointerdown="startDrag('s', $event)" />
+                    <span class="handle w" @pointerdown="startDrag('w', $event)" />
+                    <span class="handle e" @pointerdown="startDrag('e', $event)" />
                   </div>
                 </div>
 
@@ -1134,7 +1178,7 @@ onBeforeUnmount(() => {
           <div
             class="lightbox-stage"
             :class="{ panning: isPreviewPanning }"
-            @mousedown="onPreviewMouseDown"
+            @pointerdown="onPreviewMouseDown"
             @dblclick="togglePreviewZoom"
           >
             <div
@@ -1249,6 +1293,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   animation: fadeIn 0.15s ease-out;
+  touch-action: none;
   -webkit-app-region: drag; /* 允许在弹窗外围所有暗色留白区直接按住拖拽移动整个窗口 */
 }
 
@@ -1264,7 +1309,7 @@ onBeforeUnmount(() => {
   min-height: 640px;
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-dialog);
   box-shadow: var(--shadow-float);
   display: flex;
   flex-direction: column;
@@ -1283,6 +1328,7 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   user-select: none;
+  touch-action: none;
   -webkit-app-region: drag; /* 接入 Windows 原生窗口拖拽移动循环 */
 }
 
@@ -1445,14 +1491,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--bg-2);
 }
 
 .fallback-icon {
   font-family: var(--font-mono, Consolas, monospace);
   font-size: 11px;
   font-weight: 700;
-  color: var(--text-muted);
+  color: var(--text-2);
 }
 
 .queue-format-badge {
@@ -1501,7 +1547,7 @@ onBeforeUnmount(() => {
   font-weight: 700;
   padding: 1px 4px;
   border-radius: 3px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--bg-2);
   border: 1px solid var(--border);
   margin-right: 4px;
 }
@@ -1514,7 +1560,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: var(--text-muted);
+  color: var(--text-2);
   font-size: 12px;
 }
 
@@ -1656,6 +1702,7 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4), inset 0 0 0 1px rgba(0, 0, 0, 0.4);
   cursor: move;
   box-sizing: border-box;
+  touch-action: none;
 }
 
 /* 手柄定义 */
@@ -1666,6 +1713,7 @@ onBeforeUnmount(() => {
   background: #fff;
   border: 1px solid #000;
   border-radius: 2px;
+  touch-action: none;
 }
 
 .handle.nw { top: -6px; left: -6px; cursor: nwse-resize; }
@@ -2174,6 +2222,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   overflow: hidden;
   cursor: grab;
+  touch-action: none;
 }
 
 .lightbox-stage.panning {

@@ -58,13 +58,13 @@ function toggleIn(list, v) {
   if (i >= 0) list.splice(i, 1)
   else list.push(v)
 }
-function toggleShape(k) { toggleIn(f.value.shapes, k); lib.layoutTick++ }
-function toggleRating(v) { toggleIn(f.value.ratings, v); lib.layoutTick++ }
-function toggleTag(id) { toggleIn(f.value.tags, id); lib.layoutTick++ }
+function toggleShape(k) { toggleIn(f.value.shapes, k); lib.bumpLayoutNow() }
+function toggleRating(v) { toggleIn(f.value.ratings, v); lib.bumpLayoutNow() }
+function toggleTag(id) { toggleIn(f.value.tags, id); lib.bumpLayoutNow() }
 function toggleFormat(e, ex) {
   if (ex) toggleIn(f.value.formatEx, e)
   else toggleIn(f.value.formats, e)
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 const tagManage = ref(false)
 const tagsShown = computed(() => (tagManage.value ? lib.tags : lib.tags.filter((t) => t.count > 0)))
@@ -114,20 +114,20 @@ function pickHex(hex) {
   colorState.value.value = rgb
   colorState.value.on = true
   lib.ensurePalettes().catch(() => {}) // 新入库/刚切换视图时兜底补齐，否则颜色筛选恒 0
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 function pickPreset(hex) { pickHex(hex) }
 function toggleGray() {
   colorState.value.gray = !colorState.value.gray
   if (colorState.value.gray) lib.ensurePalettes().catch(() => {})
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 function clearColor() {
   colorState.value.on = false
   colorState.value.gray = false
   colorState.value.value = null
   hexInput.value = ''
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 function onHexEnter() {
   if (hexInput.value) pickHex(hexInput.value.trim())
@@ -137,7 +137,7 @@ function clearSection(kind) {
   if (kind === 'rating') f.value.ratings = []
   if (kind === 'tag') f.value.tags = []
   if (kind === 'format') { f.value.formats = []; f.value.formatEx = [] }
-  lib.layoutTick++
+  lib.bumpLayoutNow()
 }
 </script>
 
@@ -164,7 +164,7 @@ function clearSection(kind) {
       </div>
       <div class="acc-row">
         <span>准确度:</span>
-        <input type="range" min="5" max="40" step="1" :value="colorState.accuracy ?? 20" @input="colorState.accuracy = Number($event.target.value); lib.layoutTick++" />
+        <input type="range" min="5" max="40" step="1" :value="colorState.accuracy ?? 20" @input="colorState.accuracy = Number($event.target.value); lib.bumpLayout()" />
       </div>
     </div>
 
@@ -179,8 +179,8 @@ function clearSection(kind) {
         </button>
         <button class="chip" :class="{ on: f.shapes.includes('custom') }" @click="toggleShape('custom')">
           自定
-          <input class="num" type="number" min="1" v-model.number="f.customW" @click.stop @change="lib.layoutTick++" /> :
-          <input class="num" type="number" min="1" v-model.number="f.customH" @click.stop @change="lib.layoutTick++" />
+          <input class="num" type="number" min="1" v-model.number="f.customW" @click.stop @change="lib.bumpLayoutNow()" /> :
+          <input class="num" type="number" min="1" v-model.number="f.customH" @click.stop @change="lib.bumpLayoutNow()" />
         </button>
       </div>
     </div>
@@ -244,7 +244,7 @@ function clearSection(kind) {
 <style scoped>
 .fpanel {
   width: 320px; max-height: 66vh; overflow-y: auto;
-  padding: 4px 14px 12px; border-radius: 16px; background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.2); box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
+  padding: 4px 14px 12px; border-radius: var(--radius-dialog); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.2); box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
   scrollbar-width: none;
 }
 .fpanel::-webkit-scrollbar { display: none; }

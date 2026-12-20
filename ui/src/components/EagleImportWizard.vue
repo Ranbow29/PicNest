@@ -195,7 +195,7 @@ function close() {
 }
 .eg-card {
   width: min(600px, 92vw); max-height: 86vh; display: flex; flex-direction: column;
-  background: var(--panel-strong); border: 1px solid var(--border); border-radius: 16px;
+  background: var(--panel-strong); border: 1px solid var(--border); border-radius: var(--radius-dialog);
   box-shadow: var(--shadow); overflow: hidden;
 }
 .eg-head { display: flex; align-items: flex-start; justify-content: space-between; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }

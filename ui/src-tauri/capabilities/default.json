@@ -5,7 +5,9 @@
   "windows": [
     "main",
     "capture-*",
-    "pin-*"
+    "pin-*",
+    "pinbar",
+    "pinmenu"
   ],
   "permissions": [
     "core:default",

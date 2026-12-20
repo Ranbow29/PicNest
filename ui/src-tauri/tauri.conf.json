@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "PicNest",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "identifier": "com.picnest.app",
   "build": {
     "frontendDist": "../../app/resources/app/dist",
@@ -13,8 +13,9 @@
     "windows": [
       {
         "title": "PicNest",
-        "width": 1280,
-        "height": 800,
+        "width": 1600,
+        "height": 1000,
+        "center": true,
         "resizable": true,
         "fullscreen": false,
         "decorations": false,

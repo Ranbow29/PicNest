@@ -58,7 +58,7 @@ function onKey(e) {
   display: flex; align-items: center; justify-content: center;
 }
 .np-card {
-  width: 320px; padding: 16px; border-radius: 16px;
+  width: 320px; padding: 16px; border-radius: var(--radius-dialog);
   background: var(--panel-strong); border: 1px solid var(--border);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
   animation: npop 0.16s ease;

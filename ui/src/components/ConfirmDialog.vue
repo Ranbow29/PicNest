@@ -34,7 +34,7 @@ const dlg = computed(() => lib.confirmDialog)
 .cf-card {
   width: min(420px, 88vw);
   background: var(--panel-strong); backdrop-filter: blur(var(--blur));
-  border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+  border: 1px solid var(--border); border-radius: var(--radius-dialog); box-shadow: var(--shadow);
   padding: 18px 18px 14px;
   animation: cf-in 0.18s var(--ease-overshoot);
 }

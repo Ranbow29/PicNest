@@ -1,18 +1,26 @@
 <script setup>
-// 详情浮岛尺寸手柄：左缘=宽度、顶边=高度、左上角=自由变换；支点固定在右下角
+// 详情浮岛尺寸手柄：左缘=宽度、顶边=高度、左上角=自由变换；支点固定在右下角（支持鼠标与数位笔）
+import { onBeforeUnmount } from 'vue'
 import { useLibrary } from '../stores/library'
 const lib = useLibrary()
 let drag = null
 
 function start(kind, e) {
-  if (e.button !== 0) return
+  if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return
   e.preventDefault()
   const host = e.currentTarget.parentElement
   const insp = host?.querySelector('.inspector')?.getBoundingClientRect()
   const hr = host?.getBoundingClientRect()
   if (!insp || !hr) return
+  const pid = typeof e.pointerId === 'number' ? e.pointerId : -1
+  const capEl = e.currentTarget || null
+  if (capEl && pid >= 0) {
+    try { capEl.setPointerCapture?.(pid) } catch {}
+  }
   drag = {
     kind,
+    pointerId: pid,
+    captureEl: capEl,
     x0: e.clientX,
     y0: e.clientY,
     w0: lib.inspectorWidth,
@@ -20,13 +28,15 @@ function start(kind, e) {
     h0: Math.round(insp.height),
     maxH: Math.max(240, Math.round(hr.height - 50)), // 顶边不越过 40px（窗控按钮下缘 39 之下）
   }
-  document.addEventListener('mousemove', onMove)
-  document.addEventListener('mouseup', onUp)
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
   document.body.style.cursor = kind === 'both' ? 'nwse-resize' : kind === 'y' ? 'ns-resize' : 'col-resize'
   document.body.style.userSelect = 'none'
 }
 function onMove(e) {
   if (!drag) return
+  if (drag.pointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== drag.pointerId) return
   const dx = e.clientX - drag.x0
   const dy = e.clientY - drag.y0
   if (drag.kind !== 'y') lib.setInspectorWidth(drag.w0 - dx) // 左缘向左拖 = 加宽
@@ -35,27 +45,37 @@ function onMove(e) {
     lib.setInspectorHeight(h >= drag.maxH - 2 ? 0 : h) // 拖到满高就回到自适应
   }
 }
-function onUp() {
+function onUp(e) {
+  if (e && drag && drag.pointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== drag.pointerId) return
+  if (drag) {
+    try {
+      if (drag.captureEl && drag.pointerId >= 0 && drag.captureEl.hasPointerCapture?.(drag.pointerId)) {
+        drag.captureEl.releasePointerCapture(drag.pointerId)
+      }
+    } catch {}
+  }
   drag = null
-  document.removeEventListener('mousemove', onMove)
-  document.removeEventListener('mouseup', onUp)
+  window.removeEventListener('pointermove', onMove)
+  window.removeEventListener('pointerup', onUp)
+  window.removeEventListener('pointercancel', onUp)
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
 }
 function resetHeight() { lib.setInspectorHeight(0) }
+onBeforeUnmount(() => onUp())
 </script>
 
 <template>
   <div class="insp-grip l" :class="{ fixed: lib.inspectorHeight > 0 }" title="拖拽调整详情宽度"
-       @mousedown="start('x', $event)" />
+       @pointerdown="start('x', $event)" />
   <div class="insp-grip t" :class="{ fixed: lib.inspectorHeight > 0 }" title="拖拽调整详情高度（双击恢复满高）"
-       @mousedown="start('y', $event)" @dblclick="resetHeight" />
+       @pointerdown="start('y', $event)" @dblclick="resetHeight" />
   <div class="insp-grip c" :class="{ fixed: lib.inspectorHeight > 0 }" title="自由调整宽高（支点右下角，双击恢复满高）"
-       @mousedown="start('both', $event)" @dblclick="resetHeight" />
+       @pointerdown="start('both', $event)" @dblclick="resetHeight" />
 </template>
 
 <style scoped>
-.insp-grip { position: absolute; z-index: 25; pointer-events: auto; }
+.insp-grip { position: absolute; z-index: 25; pointer-events: auto; touch-action: none; }
 /* 左缘：宽度 */
 .insp-grip.l {
   top: 40px; bottom: 10px; right: calc(var(--insp-w, 296px) + 6px);

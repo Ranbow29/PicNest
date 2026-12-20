@@ -325,7 +325,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .pl-layer { position: fixed; inset: 0; z-index: 950; display: flex; align-items: center; justify-content: center; background: rgba(20, 18, 14, 0.38); backdrop-filter: blur(3px); }
-.pl-card { width: min(980px, 94vw); height: min(84vh, 900px); display: flex; flex-direction: column; background: var(--panel-strong); backdrop-filter: blur(var(--blur)) saturate(1.1); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-float); animation: pl-in 0.18s var(--ease-overshoot); overflow: hidden; }
+.pl-card { width: min(980px, 94vw); height: min(84vh, 900px); display: flex; flex-direction: column; background: var(--panel-strong); backdrop-filter: blur(var(--blur)) saturate(1.1); border: 1px solid var(--border); border-radius: var(--radius-dialog); box-shadow: var(--shadow-float); animation: pl-in 0.18s var(--ease-overshoot); overflow: hidden; }
 @keyframes pl-in { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
 .pl-head { display: flex; align-items: center; gap: 14px; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
 .pl-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; }
@@ -376,7 +376,7 @@ onBeforeUnmount(() => {
 .pl-actions { margin-top: 9px; display: flex; gap: 8px; align-items: center; }
 .pl-link { font-size: 11px; color: var(--accent); text-decoration: none; }
 .pf-layer { position: fixed; inset: 0; z-index: 960; display: flex; align-items: center; justify-content: center; background: rgba(20, 18, 14, 0.35); backdrop-filter: blur(3px); }
-.pf-card { width: min(760px, 86vw); height: min(70vh, 720px); display: flex; flex-direction: column; background: var(--panel-strong); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-float); overflow: hidden; animation: pl-in 0.18s var(--ease-overshoot); }
+.pf-card { width: min(760px, 86vw); height: min(70vh, 720px); display: flex; flex-direction: column; background: var(--panel-strong); border: 1px solid var(--border); border-radius: var(--radius-dialog); box-shadow: var(--shadow-float); overflow: hidden; animation: pl-in 0.18s var(--ease-overshoot); }
 .pf-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .pf-title { font-size: 13px; font-weight: 600; }
 .pf-type { font-size: 10px; color: var(--accent); }
