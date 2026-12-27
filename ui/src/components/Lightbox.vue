@@ -4,6 +4,7 @@ import { useLibrary } from '../stores/library'
 import { fileUrl, api } from '../api'
 import { isTextPath, isVideoPath, extOf } from '../lib/fileKinds'
 import { renderAmbientBlur } from '../lib/ambientBlur'
+import { appActive } from '../lib/appActivity'
 import {
   isPreviewableImage,
   getCachedPreviewPath,
@@ -160,14 +161,18 @@ const ambientUrl = computed(() => {
 })
 const ambientBlurredUrl = ref('')
 let ambientNonce = 0
-watch(ambientUrl, async (u) => {
+let ambientTimer = 0
+watch(ambientUrl, (u) => {
   const nonce = ++ambientNonce
+  clearTimeout(ambientTimer)
   if (!u) {
     ambientBlurredUrl.value = ''
     return
   }
-  const baked = await renderAmbientBlur(u, { size: 96, blur: 14 })
-  if (nonce === ambientNonce) ambientBlurredUrl.value = baked || u
+  ambientTimer = setTimeout(async () => {
+    const baked = await renderAmbientBlur(u, { size: 96, blur: 14 })
+    if (nonce === ambientNonce) ambientBlurredUrl.value = baked || u
+  }, 65)
 }, { immediate: true })
 /* 底部工具条仅在鼠标移到底部按钮区域时才缓慢浮现，其余时刻完全隐身，不抢画面 */
 const dockHover = ref(false)
@@ -193,7 +198,22 @@ let flipRaf = 0
    再从他的缩放继续。不这么做的话动画每帧都在覆写 scale/tx/ty，和滚轮互相抢，
    屏幕上就会出现“放大残影”闪烁约半秒。 */
 let flipTargetScale = 1
-const isPsd = computed(() => extOf(lib.lightbox.path) === '.psd')
+const isPsd = computed(() => {
+  const e = extOf(lib.lightbox.path)
+  return e === '.psd' || e === '.psb' || e === '.clip'
+})
+async function pinCurrentImage() {
+  const p = lib.lightbox.path
+  if (!p) return
+  try {
+    const r = await api.pinFromFile(p)
+    if (r?.ok) {
+      lib.showNote?.('已置顶贴图到桌面（Alt+滚轮调透明 / T 穿透描图）')
+    } else if (r?.error) {
+      lib.showNote?.(r.error)
+    }
+  } catch {}
+}
 /* PSD 原图：主进程用 ag-psd 合成整幅 PNG（不是 400/1024 缩略图），先显示缩略图占位 */
 const psdFull = ref('')
 const psdLoading = ref(false)
@@ -205,7 +225,8 @@ const useFull = computed(() => {
   if (lib.viewer.cropMode) return true
   const m = meta.value
   if (!m?.width || !m?.height) return false
-  return lib.viewer.scale * Math.max(m.width, m.height) > 2200
+  const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1
+  return lib.viewer.scale * Math.max(m.width, m.height) * dpr > 2150
 })
 /* 大图加载兜底：原图失败→缩略图；都失败→错误提示（不显示裂图） */
 const stageFallback = ref(false)
@@ -268,7 +289,7 @@ watch(() => lib.lightbox.path, async (p) => {
   stageDead.value = false
   psdFull.value = ''
   psdError.value = ''
-  psdLoading.value = extOf(p) === '.psd'
+  psdLoading.value = isPsd.value
   if (!psdLoading.value) return
   try {
     const res = await api.psdPreview(p)
@@ -299,8 +320,10 @@ watch(() => lib.lightbox.path, async (p) => {
 }, { immediate: true })
 
 let previewNonce = 0
+let previewSettleTimer = 0
 async function reloadPreview(p, isSwitch = false) {
   const nonce = ++previewNonce
+  clearTimeout(previewSettleTimer)
   previewError.value = false
   if (!isPreviewableImage(p)) {
     previewPath.value = ''
@@ -322,20 +345,29 @@ async function reloadPreview(p, isSwitch = false) {
     stageDead.value = false
     stageFallback.value = false
   }
-  try {
-    const res = await api.viewPreview(p)
-    if (nonce !== previewNonce || lib.lightbox.path !== p || !res?.ok || !res.path) return
-    const curMtime = meta.value?.modify_time || 0
-    rememberPreviewPath(p, curMtime, res.path)
-    const u = fileUrl(res.path) + '?v=' + curMtime
-    await decodeIntoPool(u, p)
-    if (nonce === previewNonce && lib.lightbox.path === p) {
-      previewPath.value = res.path
-      stageDead.value = false
-      stageFallback.value = false
-      scheduleNeighborPrefetch(orderList.value, p, (fp) => lib.imageMap.get(fp))
-    }
-  } catch (e) { /* 预览失败不阻塞原图 */ }
+  const runFetch = async () => {
+    if (nonce !== previewNonce || lib.lightbox.path !== p) return
+    try {
+      const res = await api.viewPreview(p)
+      if (nonce !== previewNonce || lib.lightbox.path !== p || !res?.ok || !res.path) return
+      const curMtime = meta.value?.modify_time || 0
+      rememberPreviewPath(p, curMtime, res.path)
+      const u = fileUrl(res.path) + '?v=' + curMtime
+      await decodeIntoPool(u, p)
+      if (nonce === previewNonce && lib.lightbox.path === p) {
+        previewPath.value = res.path
+        stageDead.value = false
+        stageFallback.value = false
+        scheduleNeighborPrefetch(orderList.value, p, (fp) => lib.imageMap.get(fp))
+      }
+    } catch (e) { /* 预览失败不阻塞原图 */ }
+  }
+  // 连按方向键高速切图时延迟 75ms 才唤醒 Rust 2048px 解码，避免 30 张/秒雪崩积压
+  if (isSwitch) {
+    previewSettleTimer = setTimeout(runFetch, 75)
+  } else {
+    runFetch()
+  }
 }
 watch(() => lib.lightbox.path, (p) => {
   reloadPreview(p, true)
@@ -497,7 +529,22 @@ function cleanupVideo() {
     } catch {}
   }
 }
+let videoPausedByBlur = false
+watch(appActive, (active) => {
+  const v = videoEl.value
+  if (!v) { videoPausedByBlur = false; return }
+  if (!active) {
+    if (!v.paused) {
+      videoPausedByBlur = true
+      try { v.pause() } catch {}
+    }
+  } else if (videoPausedByBlur) {
+    videoPausedByBlur = false
+    try { v.play()?.catch?.(() => {}) } catch {}
+  }
+})
 watch(() => lib.lightbox.path, () => {
+  videoPausedByBlur = false
   cleanupVideo()
   lib.viewer.rot = 0
   lib.viewer.flopX = false
@@ -529,9 +576,14 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  clearTimeout(previewSettleTimer)
+  clearTimeout(ambientTimer)
   cancelNeighborPrefetch()
   if (!lib.brief.open) clearDecodedPool()
   cleanupVideo()
+  if (imgEl.value) {
+    try { imgEl.value.removeAttribute('src') } catch {}
+  }
   if (flipRaf) cancelAnimationFrame(flipRaf)
   if (resizeRaf) cancelAnimationFrame(resizeRaf)
   if (pan.cropRaf) { cancelAnimationFrame(pan.cropRaf); pan.cropRaf = 0 }
@@ -1345,7 +1397,7 @@ function onKey(e) {
       />
     </template>
     <div v-if="isPsd && (psdLoading || psdError)" class="psd-note">
-      {{ psdError || 'PSD 原图渲染中，先显示缩略图…' }}
+      {{ psdError || '工程原图渲染中，先显示缩略图…' }}
     </div>
     <!-- 专业裁切层：覆盖在图片上（外部压暗 + 三分网格 + 手柄） -->
     <div v-if="lib.viewer.cropMode && layerRect" ref="cropLayer" class="crop-layer"
@@ -1388,6 +1440,7 @@ function onKey(e) {
           <line x1="21" y1="21" x2="15.8" y2="15.8" />
         </svg>
       </button>
+      <button class="dock-btn wide" title="置顶参考贴图到桌面（支持穿透描图）" @click="pinCurrentImage">📌 贴图</button>
       <i class="vsep" />
       <button class="dock-btn wide" :class="{ on: hasTransform }" :disabled="!hasTransform || saveBusy"
               title="保存旋转/翻转（覆盖原图，原件备份至软件缓存目录）" @click="saveTransform">{{ saveBusy ? '保存中…' : '保存' }}</button>

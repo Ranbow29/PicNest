@@ -88,6 +88,25 @@ pub(crate) fn with_read_conn<T>(
     out
 }
 
+pub(crate) fn clear_read_pool() {
+    if let Some(pool) = READ_POOL.get() {
+        if let Ok(mut guard) = pool.lock() {
+            guard.clear();
+        }
+    }
+}
+
+pub(crate) fn checkpoint_wal(db: &Arc<Mutex<rusqlite::Connection>>, truncate: bool) {
+    if truncate {
+        clear_read_pool();
+        if let Ok(conn) = db.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    } else if let Ok(conn) = db.try_lock() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
 /// 命令层路径白名单：只允许读写已登记图库根内的路径。
 /// 目标可能尚不存在（新建文件夹、裁切另存），所以规范化到最近的已存在祖先再把剩余段拼回去。
 /// 纵深防御：这些命令本应只由前端对库内文件调用，一旦渲染层出现注入点，
@@ -845,10 +864,6 @@ pub async fn dir_tree(folder_id: i64, state: State<'_, AppState>) -> Result<DirT
 /// LIKE 模式转义：路径里的 `_` / `%` 必须转义，否则目录名 `01_好图`
 /// 的 `_` 会当通配符，统计/封面串到兄弟目录去。
 /// 逐字符处理，避免“先转 `%` 再转 `\`”这种二次转义。
-fn escape_like_pattern(s: &str) -> String {
-    escape_like(s)
-}
-
 pub(crate) fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -1403,76 +1418,65 @@ pub struct ViewCounts {
     pub uncategorized: i64,
 }
 
+pub(crate) fn view_counts_inner(
+    conn: &rusqlite::Connection,
+    folder_id: i64,
+) -> Result<ViewCounts, String> {
+    let all: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let recent: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL AND last_opened_at > 0",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let trash_images: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NOT NULL AND trash_group IS NULL",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let trash_folders: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM picnest_trash_folders WHERE folder_id = ?1",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    // 与 query_images_http(__loose__) 口径严格对齐：走 idx_images_nav 覆盖索引，消灭全表 file_path LIKE 扫描
+    let uncategorized: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL AND (dir_rel = '' OR dir_rel IS NULL)",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    Ok(ViewCounts {
+        all,
+        recent,
+        trash: trash_images + trash_folders,
+        uncategorized,
+    })
+}
+
 #[tauri::command]
 pub async fn view_counts(folder_id: i64, state: State<'_, AppState>) -> Result<ViewCounts, String> {
     let _timer = CmdTimer::new("view_counts");
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = open_read_conn(&db_path)?;
-        let all: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL",
-                [folder_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        let recent: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL AND last_opened_at > 0",
-                [folder_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        let trash_images: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NOT NULL AND trash_group IS NULL",
-                [folder_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        let trash_folders: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM picnest_trash_folders WHERE folder_id = ?1",
-                [folder_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        let root_path: Option<String> = conn
-            .query_row(
-                "SELECT path FROM folders WHERE id = ?1",
-                [folder_id],
-                |r| r.get(0),
-            )
-            .ok();
-
-        let uncategorized = if let Some(root) = root_path {
-            let sep = std::path::MAIN_SEPARATOR;
-            let prefix = format!("{}{}", root, sep);
-            let prefix_escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            conn.query_row(
-                "SELECT COUNT(*) FROM images WHERE folder_id = ?1 AND deleted_at IS NULL AND file_path LIKE ?2 ESCAPE '\\' AND file_path NOT LIKE ?3 ESCAPE '\\'",
-                rusqlite::params![
-                    folder_id,
-                    format!("{}%", prefix_escaped),
-                    format!("{}%{}%", prefix_escaped, if sep == '\\' { "\\\\" } else { "/" })
-                ],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
-
-        Ok(ViewCounts {
-            all,
-            recent,
-            trash: trash_images + trash_folders,
-            uncategorized,
-        })
+        with_read_conn(&db_path, |conn| view_counts_inner(conn, folder_id))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2187,6 +2191,11 @@ pub async fn generate_thumbnails_batch(
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &hash);
                                 }
                             }
+                        } else if ext == "clip" {
+                            if let Some(img) = extract_clip_image(p) {
+                                let thumb = resize_smart(&img, 400, 400, has_visible_alpha(&img));
+                                let _ = save_thumb_smart(&thumb, &thumbs_dir, &hash);
+                            }
                         } else if is_video_ext(&ext) {
                             let poster = thumbs_dir.join(format!("{}-q80.jpg", hash));
                             let _ = extract_video_poster(p, &poster);
@@ -2430,6 +2439,11 @@ pub async fn generate_display_thumbs_batch(
                                     let thumb = resize_smart(&img, 1024, 1024, has_visible_alpha(&img));
                                     let _ = save_thumb_smart(&thumb, &thumbs_dir, &stem);
                                 }
+                            }
+                        } else if ext == "clip" {
+                            if let Some(img) = extract_clip_image(p) {
+                                let thumb = resize_smart(&img, 1024, 1024, has_visible_alpha(&img));
+                                let _ = save_thumb_smart(&thumb, &thumbs_dir, &stem);
                             }
                         } else if is_video_ext(&ext) {
                             if let Some(t400) = existing_thumb(&thumbs_dir, &hash) {
@@ -2770,7 +2784,7 @@ fn extract_psd_merged_image_streaming(path: &Path) -> Option<image::DynamicImage
     decode_psd_merged_section(version, channels, width, height, depth, color_mode, &color_data, &merged)
 }
 
-fn extract_psd_image(path: &Path) -> Option<image::DynamicImage> {
+pub(crate) fn extract_psd_image(path: &Path) -> Option<image::DynamicImage> {
     // 1. 优先流式跳过图层区，直接解码末尾 Merged Image Data（大 PSD 内存省 90%）
     if let Some(img) = extract_psd_merged_image_streaming(path) {
         return Some(img);
@@ -2863,6 +2877,531 @@ fn extract_psd_image(path: &Path) -> Option<image::DynamicImage> {
     None
 }
 
+// ----------------- CSP (.clip) 原生内嵌 SQLite CanvasPreview 提取 -----------------
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// 从 Clip Studio Paint `.clip` 文件中零依赖流式定位并提取内嵌 `CHNKSQLi` SQLite 块。
+/// 通过 16B 区块头 `Seek::Current` 直接跳过百 MB 级 `CHNKExta` 图层像素区，耗时 <1ms。
+fn extract_clip_sqlite_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+    const MAX_SQLITE_BYTES: u64 = 128 * 1024 * 1024;
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 64 {
+        return None;
+    }
+    let mut head = [0u8; 24];
+    f.read_exact(&mut head).ok()?;
+
+    if &head[0..8] == b"CSFCHUNK" {
+        let mut pos = 24u64;
+        for _ in 0..4096 {
+            if pos + 16 > file_len {
+                break;
+            }
+            let mut ch = [0u8; 16];
+            if f.read_exact(&mut ch).is_err() {
+                break;
+            }
+            pos += 16;
+            let tag = &ch[0..8];
+            let chunk_len = u64::from_be_bytes([
+                ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15],
+            ]);
+            if tag == b"CHNKSQLi" && chunk_len >= 100 && chunk_len <= MAX_SQLITE_BYTES && pos + chunk_len <= file_len {
+                let mut buf = vec![0u8; chunk_len as usize];
+                f.read_exact(&mut buf).ok()?;
+                if buf.starts_with(SQLITE_MAGIC) {
+                    return Some(buf);
+                }
+                return None;
+            }
+            if tag == b"CHNKFoot" || !tag.starts_with(b"CHNK") {
+                break;
+            }
+            let skip = chunk_len.min(file_len.saturating_sub(pos));
+            if f.seek(SeekFrom::Current(skip as i64)).is_err() {
+                break;
+            }
+            pos += skip;
+        }
+    }
+
+    // 兜底：若遇到非标准偏移布局，在前 64MB 内按窗口搜 CHNKSQLi
+    let scan_limit = file_len.min(64 * 1024 * 1024);
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut offset = 0u64;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    while offset < scan_limit {
+        let n = f.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        let mut window = Vec::with_capacity(carry.len() + n);
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&chunk[..n]);
+        if let Some(rel) = find_subslice(&window, b"CHNKSQLi") {
+            let abs = offset.saturating_sub(carry.len() as u64) + rel as u64;
+            if abs + 16 <= file_len {
+                f.seek(SeekFrom::Start(abs + 8)).ok()?;
+                let mut len_b = [0u8; 8];
+                f.read_exact(&mut len_b).ok()?;
+                let sql_len = u64::from_be_bytes(len_b);
+                if sql_len >= 100 && sql_len <= MAX_SQLITE_BYTES && abs + 16 + sql_len <= file_len {
+                    let mut buf = vec![0u8; sql_len as usize];
+                    f.read_exact(&mut buf).ok()?;
+                    if buf.starts_with(SQLITE_MAGIC) {
+                        return Some(buf);
+                    }
+                }
+            }
+            return None;
+        }
+        let keep = window.len().min(32);
+        carry.clear();
+        carry.extend_from_slice(&window[window.len() - keep..]);
+        offset += n as u64;
+    }
+    None
+}
+
+fn png_ihdr_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = read_be_u32(&bytes[16..20]);
+        let h = read_be_u32(&bytes[20..24]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn extract_clip_preview_and_dims(path: &Path) -> Option<(Vec<u8>, Option<(u32, u32)>)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLIP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let sqlite_bytes = extract_clip_sqlite_bytes(path)?;
+    let seq = CLIP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "picnest_clip_{}_{}.sqlite",
+        std::process::id(),
+        seq
+    ));
+    struct ClipTmpGuard(PathBuf);
+    impl Drop for ClipTmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    std::fs::write(&tmp_path, &sqlite_bytes).ok()?;
+    let _guard = ClipTmpGuard(tmp_path.clone());
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &tmp_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+
+    let png_bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT ImageData FROM CanvasPreview WHERE ImageData IS NOT NULL LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if png_bytes.is_empty() {
+        return None;
+    }
+
+    let canvas_dims: Option<(u32, u32)> = conn
+        .query_row(
+            "SELECT CAST(CanvasWidth AS INTEGER), CAST(CanvasHeight AS INTEGER) FROM Canvas LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok()
+        .and_then(|(w, h)| {
+            if w > 0 && h > 0 && w <= 65536 && h <= 65536 {
+                Some((w as u32, h as u32))
+            } else {
+                None
+            }
+        })
+        .or_else(|| png_ihdr_dims(&png_bytes));
+
+    Some((png_bytes, canvas_dims))
+}
+
+pub(crate) fn extract_clip_image(path: &Path) -> Option<image::DynamicImage> {
+    let (png_bytes, _) = extract_clip_preview_and_dims(path)?;
+    image::load_from_memory(&png_bytes).ok()
+}
+
+pub(crate) fn extract_clip_dims(path: &Path) -> Option<(u32, u32)> {
+    let (png_bytes, dims) = extract_clip_preview_and_dims(path)?;
+    dims.or_else(|| png_ihdr_dims(&png_bytes))
+}
+
+// ----------------- PNG AIGC / ComfyUI / SD 元数据流式解析 -----------------
+
+fn parse_comfy_prompt_json(prompt_str: &str) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(prompt_str).ok()?;
+    let obj = parsed.as_object()?;
+    let mut positives: Vec<String> = Vec::new();
+    let mut negatives: Vec<String> = Vec::new();
+    let mut models: Vec<String> = Vec::new();
+    let mut loras: Vec<String> = Vec::new();
+    let mut sampler = String::new();
+    let mut steps: Option<i64> = None;
+    let mut cfg: Option<f64> = None;
+    let mut seed: Option<String> = None;
+
+    // 收集节点 ID -> 指向关系，区分正向与负向编码器
+    let mut neg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for node in obj.values() {
+        let Some(inputs) = node.get("inputs").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if let Some(neg_link) = inputs.get("negative").and_then(|v| v.as_array())
+            && let Some(id_val) = neg_link.first()
+        {
+            if let Some(s) = id_val.as_str() {
+                neg_ids.insert(s.to_string());
+            } else if let Some(n) = id_val.as_i64() {
+                neg_ids.insert(n.to_string());
+            }
+        }
+    }
+
+    for (node_id, node) in obj {
+        let class_type = node
+            .get("class_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(inputs) = node.get("inputs").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for key in ["ckpt_name", "unet_name", "model_name", "diffusion_model"] {
+            if let Some(m) = inputs.get(key).and_then(|v| v.as_str()) {
+                let clean = m.trim();
+                if !clean.is_empty() && !models.iter().any(|x| x == clean) {
+                    models.push(clean.to_string());
+                }
+            }
+        }
+        for key in ["lora_name", "lora_1", "lora_2", "lora_3"] {
+            if let Some(l) = inputs.get(key).and_then(|v| v.as_str()) {
+                let clean = l.trim();
+                if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") && !loras.iter().any(|x| x == clean) {
+                    loras.push(clean.to_string());
+                }
+            }
+        }
+        if sampler.is_empty() {
+            if let Some(s) = inputs.get("sampler_name").and_then(|v| v.as_str()) {
+                sampler = s.trim().to_string();
+            }
+        }
+        if steps.is_none() {
+            steps = inputs.get("steps").and_then(|v| v.as_i64());
+        }
+        if cfg.is_none() {
+            cfg = inputs.get("cfg").and_then(|v| v.as_f64());
+        }
+        if seed.is_none() {
+            for sk in ["seed", "noise_seed"] {
+                if let Some(v) = inputs.get(sk) {
+                    if let Some(n) = v.as_i64() {
+                        seed = Some(n.to_string());
+                        break;
+                    } else if let Some(n) = v.as_u64() {
+                        seed = Some(n.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let is_text_node = class_type.contains("cliptext")
+            || class_type.contains("prompt")
+            || class_type.contains("encode")
+            || class_type.contains("text");
+        if is_text_node {
+            for tk in ["text", "prompt", "positive", "string"] {
+                if let Some(t) = inputs.get(tk).and_then(|v| v.as_str()) {
+                    let clean = t.trim();
+                    if clean.len() < 2 {
+                        continue;
+                    }
+                    let title = node
+                        .get("_meta")
+                        .and_then(|m| m.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_neg = neg_ids.contains(node_id)
+                        || title.contains("negative")
+                        || title.contains("负")
+                        || tk == "negative";
+                    let target = if is_neg { &mut negatives } else { &mut positives };
+                    if !target.iter().any(|x| x == clean) {
+                        target.push(clean.to_string());
+                    }
+                }
+            }
+            if let Some(neg_t) = inputs.get("negative").and_then(|v| v.as_str()) {
+                let clean = neg_t.trim();
+                if clean.len() >= 2 && !negatives.iter().any(|x| x == clean) {
+                    negatives.push(clean.to_string());
+                }
+            }
+        }
+    }
+
+    let mut summary: Vec<serde_json::Value> = Vec::new();
+    if !models.is_empty() {
+        summary.push(serde_json::json!({ "label": "模型", "value": models.join(", ") }));
+    }
+    if !loras.is_empty() {
+        summary.push(serde_json::json!({ "label": "LoRA", "value": loras.join(", ") }));
+    }
+    if !sampler.is_empty() {
+        summary.push(serde_json::json!({ "label": "采样器", "value": sampler }));
+    }
+    if let Some(s) = steps {
+        summary.push(serde_json::json!({ "label": "步数", "value": s.to_string() }));
+    }
+    if let Some(c) = cfg {
+        summary.push(serde_json::json!({ "label": "CFG", "value": format!("{:.2}", c).trim_end_matches('0').trim_end_matches('.').to_string() }));
+    }
+    if let Some(sd) = seed {
+        summary.push(serde_json::json!({ "label": "Seed", "value": sd }));
+    }
+
+    Some(serde_json::json!({
+        "positive": positives.join("\n"),
+        "negative": negatives.join("\n"),
+        "summary": summary,
+    }))
+}
+
+pub(crate) fn read_png_aigc_meta(path: &Path) -> serde_json::Value {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return serde_json::json!({ "ok": true, "hasMeta": false });
+    };
+    let mut sig = [0u8; 8];
+    if f.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
+        return serde_json::json!({ "ok": true, "hasMeta": false });
+    }
+
+    let mut chunks = std::collections::BTreeMap::<String, String>::new();
+    let mut hdr = [0u8; 8];
+    for _ in 0..8192 {
+        if f.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = read_be_u32(&hdr[0..4]) as u64;
+        let ctype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if &ctype == b"IEND" {
+            break;
+        }
+        let is_text = matches!(&ctype, b"tEXt" | b"iTXt" | b"zTXt");
+        if !is_text || len > 4 * 1024 * 1024 {
+            if f.seek(SeekFrom::Current((len + 4) as i64)).is_err() {
+                break;
+            }
+            continue;
+        }
+        let mut data = vec![0u8; len as usize];
+        if f.read_exact(&mut data).is_err() {
+            break;
+        }
+        // 跳过 4 字节 CRC
+        if f.seek(SeekFrom::Current(4)).is_err() {
+            break;
+        }
+
+        if &ctype == b"tEXt" {
+            if let Some(nul) = data.iter().position(|&b| b == 0) {
+                let kw = String::from_utf8_lossy(&data[..nul]).to_string();
+                let val = String::from_utf8_lossy(&data[nul + 1..]).to_string();
+                if !kw.is_empty() && !val.is_empty() {
+                    chunks.insert(kw, val);
+                }
+            }
+        } else if &ctype == b"zTXt" {
+            if let Some(nul) = data.iter().position(|&b| b == 0)
+                && nul + 2 <= data.len()
+                && data[nul + 1] == 0
+            {
+                let kw = String::from_utf8_lossy(&data[..nul]).to_string();
+                let dec = flate2::read::ZlibDecoder::new(&data[nul + 2..]);
+                let mut out = Vec::new();
+                if dec.take(4 * 1024 * 1024).read_to_end(&mut out).is_ok() {
+                    let val = String::from_utf8_lossy(&out).to_string();
+                    if !kw.is_empty() && !val.is_empty() {
+                        chunks.insert(kw, val);
+                    }
+                }
+            }
+        } else if &ctype == b"iTXt" {
+            if let Some(nul1) = data.iter().position(|&b| b == 0)
+                && nul1 + 3 <= data.len()
+            {
+                let kw = String::from_utf8_lossy(&data[..nul1]).to_string();
+                let comp_flag = data[nul1 + 1];
+                let comp_method = data[nul1 + 2];
+                let rest = &data[nul1 + 3..];
+                if let Some(nul2) = rest.iter().position(|&b| b == 0) {
+                    let rest2 = &rest[nul2 + 1..];
+                    if let Some(nul3) = rest2.iter().position(|&b| b == 0) {
+                        let text_bytes = &rest2[nul3 + 1..];
+                        let val_opt = if comp_flag == 1 && comp_method == 0 {
+                            let dec = flate2::read::ZlibDecoder::new(text_bytes);
+                            let mut out = Vec::new();
+                            dec.take(4 * 1024 * 1024)
+                                .read_to_end(&mut out)
+                                .ok()
+                                .map(|_| String::from_utf8_lossy(&out).to_string())
+                        } else {
+                            Some(String::from_utf8_lossy(text_bytes).to_string())
+                        };
+                        if let Some(val) = val_opt
+                            && !kw.is_empty()
+                            && !val.is_empty()
+                        {
+                            chunks.insert(kw, val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if chunks.is_empty() {
+        return serde_json::json!({ "ok": true, "hasMeta": false });
+    }
+
+    if let Some(prompt_raw) = chunks.get("prompt") {
+        let has_workflow = chunks.contains_key("workflow");
+        if let Some(parsed) = parse_comfy_prompt_json(prompt_raw) {
+            return serde_json::json!({
+                "ok": true,
+                "hasMeta": true,
+                "source": "ComfyUI",
+                "hasWorkflow": has_workflow,
+                "positive": parsed["positive"],
+                "negative": parsed["negative"],
+                "summary": parsed["summary"],
+                "rawText": prompt_raw,
+            });
+        }
+    }
+
+    if let Some(params) = chunks.get("parameters") {
+        let mut positive = params.as_str();
+        let mut negative = "";
+        let mut tail = "";
+        if let Some((pos_part, rest)) = params.split_once("\nNegative prompt:") {
+            positive = pos_part.trim();
+            if let Some((neg_part, step_part)) = rest.split_once("\nSteps:") {
+                negative = neg_part.trim();
+                tail = step_part.trim();
+            } else {
+                negative = rest.trim();
+            }
+        } else if let Some((pos_part, step_part)) = params.split_once("\nSteps:") {
+            positive = pos_part.trim();
+            tail = step_part.trim();
+        }
+        let mut summary = Vec::new();
+        if !tail.is_empty() {
+            for kv in format!("Steps: {tail}").split(',') {
+                if let Some((k, v)) = kv.split_once(':') {
+                    let kk = k.trim();
+                    let vv = v.trim();
+                    if !kk.is_empty() && !vv.is_empty() && summary.len() < 8 {
+                        summary.push(serde_json::json!({ "label": kk, "value": vv }));
+                    }
+                }
+            }
+        }
+        return serde_json::json!({
+            "ok": true,
+            "hasMeta": true,
+            "source": "WebUI / SD",
+            "positive": positive,
+            "negative": negative,
+            "summary": summary,
+            "rawText": params,
+        });
+    }
+
+    // 兼容 NovelAI / 其他创作软件写入的 Description / Comment
+    let interesting_keys = ["Description", "Comment", "Software", "workflow"];
+    let matched: Vec<(&String, &String)> = chunks
+        .iter()
+        .filter(|(k, _)| interesting_keys.iter().any(|ik| k.eq_ignore_ascii_case(ik)))
+        .collect();
+    if matched.is_empty() {
+        return serde_json::json!({ "ok": true, "hasMeta": false });
+    }
+    let positive = chunks
+        .get("Description")
+        .cloned()
+        .unwrap_or_default();
+    let summary: Vec<serde_json::Value> = matched
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("Description"))
+        .map(|(k, v)| {
+            let preview = if v.chars().count() > 140 {
+                format!("{}…", v.chars().take(140).collect::<String>())
+            } else {
+                (*v).clone()
+            };
+            serde_json::json!({ "label": k, "value": preview })
+        })
+        .collect();
+    let raw_text = matched
+        .iter()
+        .map(|(k, v)| format!("{k}:\n{v}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    serde_json::json!({
+        "ok": true,
+        "hasMeta": true,
+        "source": chunks.get("Software").cloned().unwrap_or_else(|| "PNG 元数据".to_string()),
+        "positive": positive,
+        "negative": "",
+        "summary": summary,
+        "rawText": raw_text,
+    })
+}
+
+#[tauri::command]
+pub async fn get_image_aigc_meta(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let scoped = library_scoped_path(&db_path, &file_path)?;
+        Ok(read_png_aigc_meta(&scoped))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // ----------------- 移出根文件 -----------------
 
 #[tauri::command]
@@ -2953,6 +3492,8 @@ pub async fn fill_image_dims(
                     .to_ascii_lowercase();
                 let dims = if ext == "psd" || ext == "psb" {
                     extract_psd_dims(p)
+                } else if ext == "clip" {
+                    extract_clip_dims(p)
                 } else if is_video_ext(&ext) {
                     extract_video_dims(p)
                 } else {
@@ -2991,14 +3532,25 @@ pub async fn fill_image_dims(
 fn psd_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
     let p = Path::new(file_path);
     if !p.exists() {
-        return serde_json::json!({ "ok": false, "error": "PSD 文件不存在" });
+        return serde_json::json!({ "ok": false, "error": "工程文件不存在" });
     }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let thumbs_dir = data_dir.join("cache").join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
     let hash = format!("{:x}", fnv1a_hash(file_path.as_bytes()));
-    let preview_path = thumbs_dir.join(format!("psd-{}.webp", hash));
+    let prefix = if ext == "clip" { "clip" } else { "psd" };
+    let preview_path = thumbs_dir.join(format!("{}-{}.webp", prefix, hash));
     if !preview_path.exists() {
-        if let Some(img) = extract_psd_image(p) {
+        let extracted = if ext == "clip" {
+            extract_clip_image(p)
+        } else {
+            extract_psd_image(p)
+        };
+        if let Some(img) = extracted {
             let out_img = if img.width() > 3000 || img.height() > 3000 {
                 img.thumbnail(2560, 2560)
             } else {
@@ -3008,10 +3560,38 @@ fn psd_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
                 return serde_json::json!({ "ok": false, "error": e.to_string() });
             }
         } else {
-            return serde_json::json!({ "ok": false, "error": "PSD 解析失败" });
+            return serde_json::json!({ "ok": false, "error": if ext == "clip" { "CLIP 预览解析失败" } else { "PSD 解析失败" } });
         }
     }
     serde_json::json!({ "ok": true, "path": preview_path.to_string_lossy().to_string() })
+}
+
+static PREVIEW_DECODE_GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+struct PreviewDecodePermit;
+
+impl PreviewDecodePermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = PREVIEW_DECODE_GATE
+            .get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= 2 {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for PreviewDecodePermit {
+    fn drop(&mut self) {
+        if let Some((lock, cvar)) = PREVIEW_DECODE_GATE.get() {
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
 }
 
 fn view_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
@@ -3024,7 +3604,7 @@ fn view_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "psd" || ext == "psb" {
+    if ext == "psd" || ext == "psb" || ext == "clip" {
         return psd_preview_inner(file_path, data_dir);
     }
 
@@ -3050,6 +3630,13 @@ fn view_preview_inner(file_path: &str, data_dir: &Path) -> serde_json::Value {
     let old_view_webp = thumbs_dir.join(format!("view-{}.webp", hash));
     if old_view_webp.exists() {
         return serde_json::json!({ "ok": true, "path": old_view_webp.to_string_lossy().to_string() });
+    }
+
+    // 有界并发闸门：最多同时解码 2 张 2400px+ 超大图，防止连切瞬时爆内存
+    let _permit = PreviewDecodePermit::acquire();
+    // 拿到许可后再复查一次缓存，同行单飞请求直接命中返回
+    if let Some(cached) = existing_thumb(&thumbs_dir, &stem) {
+        return serde_json::json!({ "ok": true, "path": cached.to_string_lossy().to_string() });
     }
 
     let Ok(img) = image::open(p) else {
@@ -3977,35 +4564,6 @@ pub async fn move_dir(
 }
 
 // ----------------- 排序同步文件名与重命名 -----------------
-
-fn strip_order_prefix(name: &str) -> String {
-    if let Some(pos) = name.find('_') {
-        let num = &name[..pos];
-        if (1..=4).contains(&num.len()) && num.chars().all(|c| c.is_ascii_digit()) {
-            let rest = &name[pos + 1..];
-            // 避免把 2026_08_23 这类日期名当成排序前缀
-            if num.len() == 4
-                && rest.len() >= 5
-                && rest.as_bytes()[0].is_ascii_digit()
-                && rest.as_bytes()[1].is_ascii_digit()
-                && rest.as_bytes()[2] == b'_'
-                && rest.as_bytes()[3].is_ascii_digit()
-                && rest.as_bytes()[4].is_ascii_digit()
-            {
-                return name.to_string();
-            }
-            if !rest.is_empty() {
-                return rest.to_string();
-            }
-        }
-    }
-    name.to_string()
-}
-
-fn pad_order_num(idx: usize, total: usize) -> String {
-    let width = total.to_string().len().max(2);
-    format!("{:0width$}", idx, width = width)
-}
 
 /// 剥掉“我们加的”排序前缀：只认 2–3 位数字 + 下划线。
 /// 比旧的 `strip_order_prefix`（1–4 位）保守——4 位是 `0524_`、`2023_` 这类日期/年份，不能碰。
@@ -5747,46 +6305,89 @@ pub async fn picnest_random(
 ) -> Result<Vec<ImageItem>, String> {
     let db_path = state.db_path.clone();
     let thumbs_dir = state.data_dir.join("cache").join("thumbs");
-    let lim = normalize_limit(limit.unwrap_or(300));
+    let lim = normalize_limit(limit.unwrap_or(300)) as usize;
     tauri::async_runtime::spawn_blocking(move || {
         with_read_conn(&db_path, |conn| {
-            let mut stmt = conn
-                .prepare(
+            // 覆盖索引取出全部活图 ID，内存部分 Fisher-Yates O(lim) 均匀抽样，避免全表 ORDER BY RANDOM() 排序
+            let mut all_ids: Vec<i64> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM images WHERE folder_id = ?1 AND deleted_at IS NULL")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([folder_id], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.flatten().collect()
+            };
+            if all_ids.is_empty() || lim == 0 {
+                return Ok(Vec::new());
+            }
+            let take_n = lim.min(all_ids.len());
+            let mut seed_bytes = [0u8; 8];
+            let mut rng_state = if getrandom::fill(&mut seed_bytes).is_ok() {
+                u64::from_le_bytes(seed_bytes)
+            } else {
+                now_ms() as u64 ^ 0x9e37_79b9_7f4a_7c15
+            };
+            if rng_state == 0 {
+                rng_state = 0x517c_c1b7_2722_0a95;
+            }
+            for i in 0..take_n {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let j = i + (rng_state as usize % (all_ids.len() - i));
+                all_ids.swap(i, j);
+            }
+            let picked = &all_ids[..take_n];
+            let mut by_id: std::collections::HashMap<i64, ImageItem> =
+                std::collections::HashMap::with_capacity(take_n);
+            for chunk in picked.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
                     "SELECT id, folder_id, file_path, size, mtime, width, height, thumbnail_path, last_opened_at, annotation, url, deleted_at, COALESCE(rating, 0), COALESCE(is_favorite, 0)
-                     FROM images
-                     WHERE folder_id = ?1 AND deleted_at IS NULL
-                     ORDER BY RANDOM() LIMIT ?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(rusqlite::params![folder_id, lim], |r| {
-                    let file_path: String = r.get(2)?;
-                    let file_name = Path::new(&file_path)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| file_path.clone());
-                    let raw_tp: Option<String> = r.get(7)?;
-                    let thumbnail_path = resolve_existing_thumb(raw_tp, &file_path, &thumbs_dir);
-                    Ok(ImageItem {
-                        id: r.get(0)?,
-                        folder_id: r.get(1)?,
-                        file_path,
-                        file_name,
-                        file_size: r.get(3)?,
-                        modify_time: r.get(4)?,
-                        width: r.get(5)?,
-                        height: r.get(6)?,
-                        thumbnail_path,
-                        rating: r.get(12)?,
-                        is_favorite: r.get::<_, i64>(13).unwrap_or(0) != 0,
-                        last_opened_at: r.get(8)?,
-                        annotation: r.get(9)?,
-                        url: r.get(10)?,
-                        deleted_at: r.get(11)?,
+                     FROM images WHERE id IN ({})",
+                    placeholders
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                        let file_path: String = r.get(2)?;
+                        let file_name = Path::new(&file_path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| file_path.clone());
+                        let raw_tp: Option<String> = r.get(7)?;
+                        let thumbnail_path = resolve_existing_thumb(raw_tp, &file_path, &thumbs_dir);
+                        Ok(ImageItem {
+                            id: r.get(0)?,
+                            folder_id: r.get(1)?,
+                            file_path,
+                            file_name,
+                            file_size: r.get(3)?,
+                            modify_time: r.get(4)?,
+                            width: r.get(5)?,
+                            height: r.get(6)?,
+                            thumbnail_path,
+                            rating: r.get(12)?,
+                            is_favorite: r.get::<_, i64>(13).unwrap_or(0) != 0,
+                            last_opened_at: r.get(8)?,
+                            annotation: r.get(9)?,
+                            url: r.get(10)?,
+                            deleted_at: r.get(11)?,
+                        })
                     })
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(rows.flatten().collect())
+                    .map_err(|e| e.to_string())?;
+                for item in rows.flatten() {
+                    by_id.insert(item.id, item);
+                }
+            }
+            let mut out = Vec::with_capacity(take_n);
+            for id in picked {
+                if let Some(item) = by_id.remove(id) {
+                    out.push(item);
+                }
+            }
+            Ok(out)
         })
     })
     .await
@@ -6015,11 +6616,37 @@ fn rel_of_image(root_path: &str, file_path: &str) -> String {
     String::new()
 }
 
-fn meta_export_inner(conn: &rusqlite::Connection, root_id: i64) -> Result<serde_json::Value, String> {
+#[cfg(target_os = "windows")]
+fn set_dir_hidden_win32(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let cur = GetFileAttributesW(wide.as_ptr());
+        if cur != INVALID_FILE_ATTRIBUTES && (cur & FILE_ATTRIBUTE_HIDDEN) == 0 {
+            SetFileAttributesW(wide.as_ptr(), cur | FILE_ATTRIBUTE_HIDDEN);
+        }
+    }
+}
+
+fn meta_export_collect(
+    conn: &rusqlite::Connection,
+    root_id: i64,
+) -> Result<(PathBuf, serde_json::Value), String> {
     let root_path: String = conn
         .query_row("SELECT path FROM folders WHERE id = ?1", [root_id], |r| r.get(0))
         .map_err(|_| "根文件不存在".to_string())?;
-    let rp = Path::new(&root_path);
+    let rp = PathBuf::from(&root_path);
     if !rp.is_dir() {
         return Err("根目录不存在".to_string());
     }
@@ -6203,20 +6830,16 @@ fn meta_export_inner(conn: &rusqlite::Connection, root_id: i64) -> Result<serde_
             "images": images_order
         }
     });
+    Ok((rp, meta))
+}
 
+fn meta_export_write(rp: &Path, meta: &serde_json::Value) -> Result<serde_json::Value, String> {
     let meta_dir = rp.join(".picnest");
     std::fs::create_dir_all(&meta_dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("attrib")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["+h", &meta_dir.to_string_lossy()])
-            .output();
-    }
+    set_dir_hidden_win32(&meta_dir);
     let meta_file = meta_dir.join("meta.json");
-    let pretty = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    let pretty = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     let staged = crate::fs_ops::stage_write_new(&meta_file, pretty.as_bytes())?;
     if let Err(error) = crate::fs_ops::verify_staged_temp(&staged) {
         crate::fs_ops::cleanup_part(&staged.temp_path);
@@ -6235,6 +6858,12 @@ fn meta_export_inner(conn: &rusqlite::Connection, root_id: i64) -> Result<serde_
         "ok": true,
         "path": meta_file.to_string_lossy().to_string()
     }))
+}
+
+#[allow(dead_code)]
+fn meta_export_inner(conn: &rusqlite::Connection, root_id: i64) -> Result<serde_json::Value, String> {
+    let (rp, meta) = meta_export_collect(conn, root_id)?;
+    meta_export_write(&rp, &meta)
 }
 
 fn meta_import_inner(conn: &mut rusqlite::Connection, root_id: i64) -> serde_json::Value {
@@ -6392,11 +7021,8 @@ fn meta_import_inner(conn: &mut rusqlite::Connection, root_id: i64) -> serde_jso
             if let Some(d_ord) = orders.get("dirs").and_then(|v| v.as_object()) {
                 for (rel, names) in d_ord {
                     if let Ok(ns) = serde_json::to_string(names) {
-                        let key = if rel.is_empty() {
-                            format!("{}|__root__", root_id)
-                        } else {
-                            format!("{}|{}", root_id, rel)
-                        };
+                        // 与 dir_tree 读取口径统一：根层键为 "<root_id>|"，不再写已废弃的 "__root__"
+                        let key = format!("{}|{}", root_id, rel);
                         let _ = tx.execute(
                             "INSERT OR IGNORE INTO picnest_dir_order (key, names) VALUES (?1, ?2)",
                             rusqlite::params![key, ns],
@@ -6454,11 +7080,14 @@ pub async fn root_meta_save(root_id: i64, state: State<'_, AppState>) -> Result<
     let _timer = CmdTimer::new("root_meta_save");
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        /* 与重命名/移动共用同一把锁：导出 meta.json 期间不允许目录结构变动。
-           顺序必须是「先文件锁、后数据库锁」，与 add_folder_by_path 等保持一致，否则会死锁。 */
+        /* 仅在查库取快照阶段短持 db.lock()，立即释放锁后在锁外序列化大 JSON 与原子写盘，
+           不再在 10 万图导出期间卡住评分、打标、改名等所有写库操作。 */
         let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        meta_export_inner(&conn, root_id)
+        let (rp, meta) = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            meta_export_collect(&conn, root_id)?
+        };
+        meta_export_write(&rp, &meta)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6469,12 +7098,19 @@ pub async fn root_meta_load(root_id: i64, state: State<'_, AppState>) -> Result<
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
-        let mut conn = db.lock().map_err(|e| e.to_string())?;
-        let res = meta_import_inner(&mut conn, root_id);
-        if res.get("created").and_then(|v| v.as_bool()) == Some(false) {
-            return meta_export_inner(&conn, root_id);
+        let export_job = {
+            let mut conn = db.lock().map_err(|e| e.to_string())?;
+            let res = meta_import_inner(&mut conn, root_id);
+            if res.get("created").and_then(|v| v.as_bool()) == Some(false) {
+                Some(meta_export_collect(&conn, root_id)?)
+            } else {
+                return Ok(res);
+            }
+        };
+        if let Some((rp, meta)) = export_job {
+            return meta_export_write(&rp, &meta);
         }
-        Ok(res)
+        Ok(serde_json::json!({ "ok": true }))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6485,31 +7121,34 @@ pub async fn root_meta_ensure(root_id: i64, state: State<'_, AppState>) -> Resul
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _filesystem_guard = crate::operation_journal::filesystem_operation_guard();
-        let mut conn = db.lock().map_err(|e| e.to_string())?;
-        let root_path: String = match conn.query_row("SELECT path FROM folders WHERE id = ?1", [root_id], |r| r.get(0)) {
-            Ok(p) => p,
-            Err(_) => return Ok(serde_json::json!({ "ok": false })),
-        };
-        let meta_file = Path::new(&root_path).join(".picnest").join("meta.json");
-        if meta_file.exists() {
-            let already: bool = conn
-                .query_row(
-                    "SELECT value FROM picnest_kv WHERE key = ?1",
-                    [format!("meta_imported_v2:{}", root_id)],
-                    |r| r.get::<_, String>(0),
-                )
-                .is_ok();
-            if !already {
-                let res = meta_import_inner(&mut conn, root_id);
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO picnest_kv (key, value) VALUES (?1, '1')",
-                    [format!("meta_imported_v2:{}", root_id)],
-                );
-                return Ok(res);
+        let export_job = {
+            let mut conn = db.lock().map_err(|e| e.to_string())?;
+            let root_path: String = match conn.query_row("SELECT path FROM folders WHERE id = ?1", [root_id], |r| r.get(0)) {
+                Ok(p) => p,
+                Err(_) => return Ok(serde_json::json!({ "ok": false })),
+            };
+            let meta_file = Path::new(&root_path).join(".picnest").join("meta.json");
+            if meta_file.exists() {
+                let already: bool = conn
+                    .query_row(
+                        "SELECT value FROM picnest_kv WHERE key = ?1",
+                        [format!("meta_imported_v2:{}", root_id)],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .is_ok();
+                if !already {
+                    let res = meta_import_inner(&mut conn, root_id);
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO picnest_kv (key, value) VALUES (?1, '1')",
+                        [format!("meta_imported_v2:{}", root_id)],
+                    );
+                    return Ok(res);
+                }
+                return Ok(serde_json::json!({ "ok": true, "existed": true, "imported": false }));
             }
-            return Ok(serde_json::json!({ "ok": true, "existed": true, "imported": false }));
-        }
-        meta_export_inner(&conn, root_id)
+            meta_export_collect(&conn, root_id)?
+        };
+        meta_export_write(&export_job.0, &export_job.1)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -7331,7 +7970,7 @@ mod tests {
             rusqlite::params![folder_id, source.to_string_lossy().to_string(), old_thumb.to_string_lossy().to_string()],
         ).unwrap();
         conn.execute(
-            "UPDATE picnest_dir_memory SET patch = ?1 WHERE root_id = ?2 AND rel = ''",
+            "INSERT OR REPLACE INTO picnest_dir_memory (root_id, rel, patch) VALUES (?2, '', ?1)",
             rusqlite::params![serde_json::json!({"coverPath": source.to_string_lossy()}).to_string(), folder_id],
         ).unwrap();
         conn.execute_batch("CREATE TRIGGER fail_library BEFORE UPDATE OF file_path ON images BEGIN SELECT RAISE(ABORT, 'injected library failure'); END;").unwrap();
@@ -7776,5 +8415,146 @@ mod tests {
         assert!(export_target.join("02_Beta").join("art.png").exists());
 
         drop(conn);
+    }
+
+    #[test]
+    fn checkpoint_wal_truncates_wal_after_clearing_read_pool() {
+        let tmp = crate::testutil::TempDir::new("picnest_wal_checkpoint");
+        let db_path = tmp.join("test.db");
+        let conn = crate::db::init_db(&db_path).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        {
+            let guard = db.lock().unwrap();
+            guard.execute("INSERT INTO folders (path) VALUES (?1)", ["C:\\lib_wal_test"]).unwrap();
+            for i in 0..50 {
+                guard
+                    .execute(
+                        "INSERT INTO images (folder_id, file_path, dir_rel) VALUES (1, ?1, '')",
+                        [format!("C:\\lib_wal_test\\img_{i}.png")],
+                    )
+                    .unwrap();
+            }
+        }
+        // Hold a pooled read connection against this temp DB so WAL cannot be truncated until cleared.
+        let count: i64 = with_read_conn(&db_path, |rconn| {
+            rconn
+                .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(count, 50);
+
+        let wal_path = db_path.with_extension("db-wal");
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_before > 0, "expected non-empty WAL before checkpoint");
+
+        checkpoint_wal(&db, true);
+
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_after, 0, "expected WAL truncated to 0 bytes after shutdown checkpoint");
+    }
+
+    #[test]
+    fn clip_extractor_reads_canvas_preview_and_dims_from_csfchunk() {
+        let tmp = crate::testutil::TempDir::new("picnest_clip_extract");
+        let sqlite_path = tmp.join("inner.sqlite");
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            20,
+            image::Rgba([180, 120, 60, 255]),
+        ));
+        let mut png_bytes = Vec::new();
+        {
+            let mut cur = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Canvas (CanvasWidth REAL, CanvasHeight REAL);
+                 INSERT INTO Canvas VALUES (1920, 1080);
+                 CREATE TABLE CanvasPreview (ImageData BLOB);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO CanvasPreview (ImageData) VALUES (?1)", [&png_bytes])
+                .unwrap();
+        }
+        let sql_raw = std::fs::read(&sqlite_path).unwrap();
+        let clip_path = tmp.join("sketch.clip");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"CSFCHUNK");
+        blob.extend_from_slice(&0u64.to_be_bytes());
+        blob.extend_from_slice(&2u64.to_be_bytes());
+        // 模拟大块 CHNKExta 像素区，验证流式跳过
+        blob.extend_from_slice(b"CHNKExta");
+        blob.extend_from_slice(&64u64.to_be_bytes());
+        blob.extend_from_slice(&vec![0xAAu8; 64]);
+        // 写入 CHNKSQLi
+        blob.extend_from_slice(b"CHNKSQLi");
+        blob.extend_from_slice(&(sql_raw.len() as u64).to_be_bytes());
+        blob.extend_from_slice(&sql_raw);
+        blob.extend_from_slice(b"CHNKFoot");
+        blob.extend_from_slice(&0u64.to_be_bytes());
+        std::fs::write(&clip_path, &blob).unwrap();
+
+        assert_eq!(extract_clip_dims(&clip_path), Some((1920, 1080)));
+        let decoded = extract_clip_image(&clip_path).expect("should decode CanvasPreview PNG");
+        assert_eq!((decoded.width(), decoded.height()), (32, 20));
+    }
+
+    #[test]
+    fn png_aigc_meta_extracts_comfyui_and_webui_chunks() {
+        let tmp = crate::testutil::TempDir::new("picnest_png_aigc");
+        let make_chunk = |ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&0u32.to_be_bytes()); // 解析器跳过 CRC
+            out
+        };
+
+        // 1) ComfyUI prompt JSON in tEXt
+        let comfy_path = tmp.join("comfy.png");
+        let prompt_json = serde_json::json!({
+            "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "anima_v2.safetensors" } },
+            "2": { "class_type": "CLIPTextEncode", "inputs": { "text": "fantasy castle, golden light" } },
+            "3": { "class_type": "CLIPTextEncode", "inputs": { "text": "blurry, bad anatomy" } },
+            "4": { "class_type": "KSampler", "inputs": { "steps": 28, "cfg": 5.5, "seed": 42, "sampler_name": "euler", "positive": ["2", 0], "negative": ["3", 0] } }
+        })
+        .to_string();
+        let mut comfy_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        comfy_bytes.extend_from_slice(&make_chunk(b"IDAT", b"fake-pixel-stream"));
+        let mut text_payload = b"prompt\0".to_vec();
+        text_payload.extend_from_slice(prompt_json.as_bytes());
+        comfy_bytes.extend_from_slice(&make_chunk(b"tEXt", &text_payload));
+        comfy_bytes.extend_from_slice(&make_chunk(b"IEND", &[]));
+        std::fs::write(&comfy_path, &comfy_bytes).unwrap();
+
+        let m1 = read_png_aigc_meta(&comfy_path);
+        assert_eq!(m1["hasMeta"], true);
+        assert_eq!(m1["source"], "ComfyUI");
+        assert_eq!(m1["positive"], "fantasy castle, golden light");
+        assert_eq!(m1["negative"], "blurry, bad anatomy");
+
+        // 2) WebUI parameters in compressed zTXt
+        let sd_path = tmp.join("webui.png");
+        let params_text = "masterpiece, sunset\nNegative prompt: lowres\nSteps: 20, Sampler: DPM++ 2M, CFG scale: 7";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        enc.write_all(params_text.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut ztxt = b"parameters\0\0".to_vec();
+        ztxt.extend_from_slice(&compressed);
+        let mut sd_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        sd_bytes.extend_from_slice(&make_chunk(b"zTXt", &ztxt));
+        sd_bytes.extend_from_slice(&make_chunk(b"IEND", &[]));
+        std::fs::write(&sd_path, &sd_bytes).unwrap();
+
+        let m2 = read_png_aigc_meta(&sd_path);
+        assert_eq!(m2["hasMeta"], true);
+        assert_eq!(m2["source"], "WebUI / SD");
+        assert_eq!(m2["positive"], "masterpiece, sunset");
+        assert_eq!(m2["negative"], "lowres");
     }
 }

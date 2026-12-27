@@ -349,7 +349,6 @@ async function dropOnLib(e, l) {
   box-sizing: border-box;
   contain: layout paint;
   transform-origin: right center;
-  will-change: transform, opacity, filter;
   transform: translate3d(0, 0, 0) scale(1);
   filter: blur(0px);
   transition: width 0.34s cubic-bezier(0.22, 1, 0.36, 1),

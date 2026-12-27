@@ -727,6 +727,10 @@ const invoke = async (name, ...args) => {
         return await tauriInvoke('images_reorder', { folderId: args[0], dirRel: args[1] ?? '', orderedPaths: args[2] })
       case 'picnestPsdPreview':
         return await tauriInvoke('psd_preview', { filePath: args[0] })
+      case 'picnestGetImageAigcMeta':
+        return await tauriInvoke('get_image_aigc_meta', { filePath: args[0] })
+      case 'picnestPinFromFile':
+        return await tauriInvoke('pin_from_file', { filePath: args[0] })
       case 'picnestVideoPreview':
         return await tauriInvoke('video_preview', { filePath: args[0] })
       case 'picnestViewPreview':
@@ -932,6 +936,37 @@ export const api = {
   // 资料库文件夹管理
   mkdir: (parentPath, name) => invoke('picnestMkdir', parentPath, name),
   deleteDir: (dirPath, rel, rootId) => invoke('picnestDeleteDir', dirPath, rel, rootId),
+  trashBundle: async (folderId, signal) => {
+    if (isTauri() && (!_apiPort || !_mediaNonce.value)) {
+      await portsReady
+    }
+    const port = _apiPort || _mediaPort.value
+    if (isTauri() && port && _mediaNonce.value) {
+      try {
+        const q = new URLSearchParams({
+          folder: String(folderId),
+          nonce: _mediaNonce.value,
+        })
+        const r = await fetch(`http://127.0.0.1:${port}/api/trash?${q}`, { cache: 'no-store', signal })
+        if (r.ok) {
+          const v = await r.json()
+          if (v && Array.isArray(v.folders) && Array.isArray(v.images) && v.counts) return v
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return null
+      }
+    }
+    const [folders, counts, images] = await Promise.all([
+      invoke('picnestTrashFolders', folderId),
+      p().picnestViewCounts?.(folderId),
+      p().picnestTrashList?.(folderId),
+    ])
+    return {
+      folders: Array.isArray(folders) ? folders : [],
+      counts: counts || { all: 0, recent: 0, trash: 0, uncategorized: 0 },
+      images: Array.isArray(images) ? images : [],
+    }
+  },
   trashFolders: (folderId) => invoke('picnestTrashFolders', folderId),
   trashRestoreFolder: (id) => invoke('picnestTrashRestoreFolder', id),
   trashPurgeFolder: (id) => invoke('picnestTrashPurgeFolder', id),
@@ -951,6 +986,8 @@ export const api = {
   stageDropChunk: (batchId, relPath, append, b64) => isTauri() ? tauriInvoke('stage_drop_chunk', { batchId, relPath, append, b64 }) : null,
   stageDropCleanup: (batchId) => isTauri() ? tauriInvoke('stage_drop_cleanup', { batchId }) : null,
   psdPreview: (filePath) => invoke('picnestPsdPreview', filePath),
+  getImageAigcMeta: (filePath) => invoke('picnestGetImageAigcMeta', filePath),
+  pinFromFile: (filePath) => invoke('picnestPinFromFile', filePath),
   videoPreview: (filePath) => invoke('picnestVideoPreview', filePath),
   videoCompat: (filePath) => window.picrand?.picnestVideoCompat?.(filePath),
   viewPreview: (filePath) => invoke('picnestViewPreview', filePath),

@@ -1700,7 +1700,13 @@
   }
 
   function onVisibility() {
-    if (document.hidden) closePanel()
+    if (document.hidden) {
+      closePanel()
+      if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = 0 }
+    } else if (!disposed) {
+      selfCheck()
+      if (!watchdogTimer) watchdogTimer = setInterval(selfCheck, 2500)
+    }
   }
   function onProbe() {
     probeTicks++
@@ -1812,6 +1818,6 @@
   /* 只有监听器全部注册成功后才置 Loaded：部分初始化失败的页面可以被后台补注入修复 */
   window.__picnestHoldCollectLoaded = true
   window.__picnestHoldCollectVersion = VERSION
-  firstCheckTimer = setTimeout(() => { firstCheckTimer = 0; selfCheck() }, 1200)
-  watchdogTimer = setInterval(selfCheck, 2500)
+  firstCheckTimer = setTimeout(() => { firstCheckTimer = 0; if (!document.hidden) selfCheck() }, 1200)
+  if (!document.hidden) watchdogTimer = setInterval(selfCheck, 2500)
 })()

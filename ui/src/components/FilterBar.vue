@@ -19,37 +19,55 @@ const shapeDefs = [
   { key: '169', label: '16:9' },
   { key: '916', label: '9:16' },
 ]
-function shapeCount(key) {
-  return lib.images.filter((i) => {
-    const w = i.width || 0, h = i.height || 0
-    if (!w || !h) return false
-    switch (key) {
-      case 'landscape': return w > h
-      case 'portrait': return h > w
-      case 'square': return w === h
-      case 'panoramaL': return w > h && w / h >= 2.5
-      case 'panoramaP': return h > w && h / w >= 2.5
-      case '43': return w / h === 4 / 3
-      case '34': return w / h === 3 / 4
-      case '169': return w / h === 16 / 9
-      case '916': return w / h === 9 / 16
-      default: return false
-    }
-  }).length
-}
 const ratingDefs = [
   { v: 0, label: '尚未评分' },
   { v: 1, label: '★' }, { v: 2, label: '★★' }, { v: 3, label: '★★★' }, { v: 4, label: '★★★★' }, { v: 5, label: '★★★★★' },
 ]
-function ratingCount(v) { return lib.images.filter((i) => (i.rating || 0) === v).length }
-const formatDefs = computed(() => {
-  const map = new Map()
-  for (const i of lib.images) {
-    const e = (i.file_name.split('.').pop() || '').toLowerCase()
-    map.set(e, (map.get(e) || 0) + 1)
+
+/* 单次 O(N) 聚合桶统计：把原先每帧 16 遍全表遍历（形状×9 + 评分×6 + 格式×1）合并为 1 遍缓存计算 */
+const filterBuckets = computed(() => {
+  const shapes = {
+    landscape: 0, portrait: 0, square: 0,
+    panoramaL: 0, panoramaP: 0,
+    '43': 0, '34': 0, '169': 0, '916': 0,
   }
-  return [...map.entries()].sort((a, b) => b[1] - a[1])
+  const ratings = [0, 0, 0, 0, 0, 0]
+  const formats = new Map()
+  for (const i of lib.images) {
+    const r = i.rating || 0
+    if (r >= 0 && r <= 5) ratings[r]++
+    const name = i.file_name || ''
+    const dot = name.lastIndexOf('.')
+    const e = dot >= 0 ? name.slice(dot + 1).toLowerCase() : ''
+    formats.set(e, (formats.get(e) || 0) + 1)
+    const w = i.width || 0, h = i.height || 0
+    if (w > 0 && h > 0) {
+      if (w > h) {
+        shapes.landscape++
+        const ratio = w / h
+        if (ratio >= 2.5) shapes.panoramaL++
+        if (ratio === 4 / 3) shapes['43']++
+        else if (ratio === 16 / 9) shapes['169']++
+      } else if (h > w) {
+        shapes.portrait++
+        const ratio = h / w
+        if (ratio >= 2.5) shapes.panoramaP++
+        if (w / h === 3 / 4) shapes['34']++
+        else if (w / h === 9 / 16) shapes['916']++
+      } else {
+        shapes.square++
+      }
+    }
+  }
+  return {
+    shapes,
+    ratings,
+    formats: [...formats.entries()].sort((a, b) => b[1] - a[1]),
+  }
 })
+function shapeCount(key) { return filterBuckets.value.shapes[key] || 0 }
+function ratingCount(v) { return filterBuckets.value.ratings[v] || 0 }
+const formatDefs = computed(() => filterBuckets.value.formats)
 const formatSearch = ref('')
 const formatDefsShown = computed(() => formatDefs.value.filter(([e]) => !formatSearch.value || e.includes(formatSearch.value.toLowerCase())))
 

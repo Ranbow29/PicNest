@@ -305,7 +305,7 @@ async function onKey(e) {
     <!-- ============ 大图工作模式 ============ -->
     <template v-if="lib.lightbox.open">
       <button class="ctl back" title="返回浏览（Esc）" @click="lib.closeLightbox()">←</button>
-      <span class="pos">{{ lib.images.findIndex((i) => i.file_path === lib.lightbox.path) + 1 }} / {{ lib.images.length }}</span>
+      <span class="pos">{{ (lib.imageIndexMap.get(lib.lightbox.path) ?? -1) + 1 }} / {{ lib.images.length }}</span>
       <div class="zoom-slider" v-if="lightboxKind === 'image'">
         <span class="z-sign">−</span>
         <input type="range" min="0.05" max="8" step="0.01" :value="lib.viewer.scale" @input="lib.viewer.scale = Number($event.target.value)" />

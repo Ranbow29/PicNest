@@ -17,6 +17,7 @@ static DIAG_TX: OnceLock<std::sync::mpsc::Sender<String>> = OnceLock::new();
 /// 图库取数 HTTP 接口需要的库路径与缩略图目录
 static API_DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static API_THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CANONICAL_THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ALLOWED_ROOTS_CACHE: OnceLock<std::sync::RwLock<(Option<Instant>, Vec<PathBuf>)>> = OnceLock::new();
 static MEDIA_NONCE: OnceLock<String> = OnceLock::new();
 
@@ -59,7 +60,15 @@ fn resolve_allowed_media_path(raw_path: &Path) -> Option<PathBuf> {
             fresh
         }
     };
-    resolve_allowed_media_path_with_roots(raw_path, API_THUMBS_DIR.get().map(PathBuf::as_path), &roots)
+    let canonical_thumbs = CANONICAL_THUMBS_DIR.get().map(PathBuf::as_path).or_else(|| {
+        API_THUMBS_DIR.get().and_then(|d| {
+            d.canonicalize().ok().map(|c| {
+                let _ = CANONICAL_THUMBS_DIR.set(c);
+                CANONICAL_THUMBS_DIR.get().unwrap().as_path()
+            })
+        })
+    });
+    resolve_allowed_media_path_with_roots(raw_path, canonical_thumbs.or_else(|| API_THUMBS_DIR.get().map(PathBuf::as_path)), &roots)
 }
 
 fn resolve_allowed_media_path_with_roots(
@@ -73,11 +82,15 @@ fn resolve_allowed_media_path_with_roots(
         return None;
     }
     let target = raw_path.canonicalize().ok()?;
-    if let Some(thumbs) = thumbs_dir
-        && let Ok(root) = thumbs.canonicalize()
-        && target.starts_with(root)
-    {
-        return Some(target);
+    if let Some(thumbs) = thumbs_dir {
+        if target.starts_with(thumbs) {
+            return Some(target);
+        }
+        if let Ok(root) = thumbs.canonicalize()
+            && target.starts_with(root)
+        {
+            return Some(target);
+        }
     }
     roots.iter().find(|root| target.starts_with(root)).cloned().map(|_| target)
 }
@@ -160,6 +173,41 @@ fn serve_images_api(query: &str) -> Option<String> {
         Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
     };
     out
+}
+
+/// GET /api/trash?folder=4&nonce=...
+/// 合并返回回收站文件夹、视图计数与回收站图片列表，避免走 Tauri IPC 排队/挂起。
+fn serve_trash_api(query: &str) -> Result<String, (u16, String)> {
+    let t0 = std::time::Instant::now();
+    let Some(db) = API_DB_PATH.get() else {
+        return Err((500, "数据库未初始化".to_string()));
+    };
+    let Some(thumbs) = API_THUMBS_DIR.get() else {
+        return Err((500, "缩略图目录未初始化".to_string()));
+    };
+    let Some(folder_id) = query_param(query, "folder").and_then(|v| v.parse::<i64>().ok()) else {
+        return Err((400, "无效的 folder 参数".to_string()));
+    };
+    let body = crate::commands::with_read_conn(db, |conn| {
+        let folders = crate::trash_ops::trash_folders_inner(conn, folder_id)?;
+        let counts = crate::commands::view_counts_inner(conn, folder_id)?;
+        let images = crate::trash_ops::trash_list_inner(conn, folder_id, thumbs)?;
+        diag_log!(
+            "api/trash folder={} folders={} images={} in {}ms",
+            folder_id,
+            folders.len(),
+            images.len(),
+            t0.elapsed().as_millis()
+        );
+        Ok(serde_json::json!({
+            "folders": folders,
+            "counts": counts,
+            "images": images,
+        })
+        .to_string())
+    })
+    .map_err(|e| (500, e))?;
+    Ok(body)
 }
 
 pub fn diag_init(data_dir: &Path) {
@@ -337,7 +385,8 @@ fn handle_client(mut stream: TcpStream, expected_port: u16) {
         let mut parked = false;
         if first {
             // 首条请求：Chromium 会预连接（连上不发请求），给 5 秒等它开口
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            // Windows 上 try_clone() 后改原 stream 不会同步到 reader 持有的句柄，必须设在 reader.get_ref() 上。
+            let _ = reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)));
             first = false;
         } else {
             use std::sync::atomic::Ordering::Relaxed;
@@ -346,7 +395,7 @@ fn handle_client(mut stream: TcpStream, expected_port: u16) {
                 return; // 挂位已满：直接关，让出 worker
             }
             parked = true;
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(2)));
         }
         let mut request_line = String::new();
         let read = reader.read_line(&mut request_line);
@@ -354,17 +403,18 @@ fn handle_client(mut stream: TcpStream, expected_port: u16) {
             PARKED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         match read {
-            Ok(0) => return,  // 对端关闭
+            Ok(0) => break,  // 对端关闭
             Ok(_) => {}
-            Err(_) => return, // 读超时 = 空闲连接，回收
+            Err(_) => break, // 读超时 = 空闲连接，回收
         }
         if request_line.trim().is_empty() {
             continue;
         }
         if !serve_request(&mut stream, &mut reader, &request_line, expected_port) {
-            return;
+            break;
         }
     }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// 处理一条请求，返回 true 表示这条连接还能继续用
@@ -380,8 +430,9 @@ fn serve_request(
     let mut keep_alive = true;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -456,12 +507,31 @@ fn serve_request(
 
     let (path_part, query) = target.split_once('?').unwrap_or((target, ""));
     let nonce = media_nonce();
-    if path_part == "/api/images" || path_part == "/diag" {
+    if path_part == "/api/images" || path_part == "/api/trash" || path_part == "/diag" {
         let supplied = query_param(query, "nonce").unwrap_or_default();
         if nonce.is_empty() || !crate::security::constant_time_eq(&supplied, nonce) {
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return false;
         }
+    }
+    if path_part == "/api/trash" {
+        let (status, reason, body) = match serve_trash_api(query) {
+            Ok(body) => (200, "OK", body),
+            Err((400, msg)) => (400, "Bad Request", serde_json::json!({ "error": msg }).to_string()),
+            Err((_, msg)) => (500, "Internal Server Error", serde_json::json!({ "error": msg }).to_string()),
+        };
+        let hdr = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nCache-Control: no-store\r\n{}\r\n",
+            status,
+            reason,
+            body.len(),
+            cors_origin,
+            conn_hdr
+        );
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return false;
+        }
+        return stream.write_all(body.as_bytes()).is_ok() && keep_alive;
     }
     if path_part == "/api/images" {
         let body = serve_images_api(query).unwrap_or_else(|| "[]".to_string());
@@ -645,6 +715,14 @@ fn serve_request(
         (200, 0, total_len - 1)
     };
 
+    let is_thumb_cache = CANONICAL_THUMBS_DIR
+        .get()
+        .is_some_and(|thumbs| path.starts_with(thumbs));
+    let cache_ctrl = if is_thumb_cache {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
     let content_len = end - start + 1;
     let hdr = if status == 206 {
         format!(
@@ -653,8 +731,8 @@ fn serve_request(
         )
     } else {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=3600\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\n{}\r\n",
-            mime, content_len, cors_origin, conn_hdr
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\n{}\r\n",
+            mime, content_len, cache_ctrl, cors_origin, conn_hdr
         )
     };
 
@@ -696,6 +774,9 @@ pub fn start_media_server(
     thumbs_dir: std::path::PathBuf,
 ) -> (u16, u16, String) {
     let _ = API_DB_PATH.set(db_path);
+    if let Ok(canon) = thumbs_dir.canonicalize() {
+        let _ = CANONICAL_THUMBS_DIR.set(canon);
+    }
     let _ = API_THUMBS_DIR.set(thumbs_dir);
     let nonce = crate::security::random_hex(24).expect("Failed to generate media nonce");
     let _ = MEDIA_NONCE.set(nonce.clone());
@@ -815,6 +896,19 @@ mod tests {
         let db_path = data.join("test.db");
         let conn = crate::db::init_db(&db_path).unwrap();
         conn.execute("INSERT INTO folders (path) VALUES (?1)", [root.to_string_lossy().to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO images (folder_id, file_path, dir_rel, deleted_at, trash_group) VALUES (1, ?1, '', 123456, NULL)",
+            [root.join("trashed.png").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO picnest_trash_folders (folder_id, rel, abs_path, trash_path, name, image_count, size, deleted_at) VALUES (1, 'old', ?1, ?2, 'old', 2, 100, 123456)",
+            [
+                root.join("old").to_string_lossy().to_string(),
+                data.join("picnest-trash").join("1-old").to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
         drop(conn);
         let (media_port, api_port, nonce) = start_media_server(db_path, thumbs);
         let encoded: String = url::form_urlencoded::byte_serialize(root.join("image.png").to_string_lossy().as_bytes()).collect();
@@ -826,10 +920,53 @@ mod tests {
         assert_eq!(request(media_port, &target, &[("Origin", "https://evil.example")]).0, 403);
         assert_eq!(request(api_port, "/api/images?folder=1&limit=10", &[]).0, 403);
         assert_eq!(request(api_port, &format!("/api/images?folder=1&limit=10&nonce={}", nonce), &[]).0, 200);
+        assert_eq!(request(api_port, "/api/trash?folder=1", &[]).0, 403);
+        assert_eq!(request(api_port, "/api/trash?folder=1&nonce=wrong", &[]).0, 403);
+        let (trash_status, trash_resp) = request(api_port, &format!("/api/trash?folder=1&nonce={}", nonce), &[]);
+        assert_eq!(trash_status, 200);
+        let trash_body = trash_resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let trash_json: serde_json::Value = serde_json::from_str(trash_body).unwrap();
+        assert_eq!(trash_json["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(trash_json["folders"][0]["name"], "old");
+        assert_eq!(trash_json["images"].as_array().unwrap().len(), 1);
+        assert_eq!(trash_json["images"][0]["file_name"], "trashed.png");
+        assert_eq!(trash_json["counts"]["trash"], 2);
         let mut stream = TcpStream::connect(("127.0.0.1", media_port)).unwrap();
         write!(stream, "GET {} HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", target, media_port).unwrap();
         let mut response = Vec::new();
         let _ = stream.read_to_end(&mut response);
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn keep_alive_idle_connection_times_out_and_closes() {
+        let port = spawn_listener();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(
+            stream,
+            "OPTIONS /diag HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
+            port
+        )
+        .unwrap();
+        let mut buf = [0u8; 1024];
+        let mut resp = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "expected 204 response before EOF");
+            resp.extend_from_slice(&buf[..n]);
+            if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 204"));
+        let t0 = Instant::now();
+        let eof = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => panic!("expected clean EOF after idle timeout (elapsed={:?}), got err={:?}", t0.elapsed(), e),
+        };
+        let elapsed = t0.elapsed();
+        assert_eq!(eof, 0, "server must close idle keep-alive socket after timeout");
+        assert!(elapsed.as_secs_f64() < 4.5, "idle keep-alive took too long to close: {:?}", elapsed);
     }
 }

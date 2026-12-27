@@ -11,7 +11,7 @@ export const NEIGHBOR_OFFSETS = [1, -1, 2]
 
 const previewPathCache = new Map() // `${filePath}|${mtime}` -> previewDiskPath
 const decodedPool = new Map()      // url -> HTMLImageElement
-const inflightDecodes = new Map()  // url -> Promise<HTMLImageElement | null>
+const inflightDecodes = new Map()  // url -> { job: Promise<HTMLImageElement | null>, im: HTMLImageElement }
 const urlsByFilePath = new Map()   // filePath -> Set<string>
 
 let prefetchTimer = 0
@@ -67,7 +67,18 @@ export function getCachedPreviewPath(filePath, modifyTime = 0) {
 export function rememberPreviewPath(filePath, modifyTime = 0, previewDiskPath = '') {
   if (!filePath || !previewDiskPath) return
   const key = `${filePath}|${modifyTime || 0}`
-  lruSet(previewPathCache, key, previewDiskPath, PATH_CACHE_LIMIT)
+  lruSet(previewPathCache, key, previewDiskPath, PATH_CACHE_LIMIT, (evictedKey, evictedDiskPath) => {
+    const sepIdx = evictedKey.lastIndexOf('|')
+    if (sepIdx > 0) {
+      const evictedFp = evictedKey.slice(0, sepIdx)
+      const evictedVer = evictedKey.slice(sepIdx + 1)
+      const tracked = urlsByFilePath.get(evictedFp)
+      if (tracked) {
+        tracked.delete(fileUrl(evictedDiskPath) + '?v=' + evictedVer)
+        if (!tracked.size) urlsByFilePath.delete(evictedFp)
+      }
+    }
+  })
   let set = urlsByFilePath.get(filePath)
   if (!set) {
     set = new Set()
@@ -93,7 +104,7 @@ export function decodeIntoPool(url, sourceFilePath = '') {
   if (existing && existing.__decoded && existing.naturalWidth > 0) {
     return Promise.resolve(existing)
   }
-  if (inflightDecodes.has(url)) return inflightDecodes.get(url)
+  if (inflightDecodes.has(url)) return inflightDecodes.get(url).job
 
   if (sourceFilePath) {
     let set = urlsByFilePath.get(sourceFilePath)
@@ -104,13 +115,13 @@ export function decodeIntoPool(url, sourceFilePath = '') {
     set.add(url)
   }
 
-  const job = new Promise((resolve) => {
-    const im = new Image()
-    im.decoding = 'async'
-    im.__pooled = true
-    im.__decoded = false
-    im.__src = url
+  const im = new Image()
+  im.decoding = 'async'
+  im.__pooled = true
+  im.__decoded = false
+  im.__src = url
 
+  const job = new Promise((resolve) => {
     const finishSuccess = () => {
       im.onload = null
       im.onerror = null
@@ -146,7 +157,7 @@ export function decodeIntoPool(url, sourceFilePath = '') {
     im.src = url
   })
 
-  inflightDecodes.set(url, job)
+  inflightDecodes.set(url, { job, im })
   return job
 }
 
@@ -225,7 +236,11 @@ export function invalidatePreviewCache(filePath) {
         decodedPool.delete(u)
         releaseImg(im)
       }
-      inflightDecodes.delete(u)
+      const inflight = inflightDecodes.get(u)
+      if (inflight) {
+        inflightDecodes.delete(u)
+        releaseImg(inflight.im)
+      }
     }
     urlsByFilePath.delete(filePath)
   }
@@ -236,8 +251,12 @@ export function clearDecodedPool() {
   for (const im of decodedPool.values()) {
     releaseImg(im)
   }
+  for (const entry of inflightDecodes.values()) {
+    releaseImg(entry.im)
+  }
   decodedPool.clear()
   inflightDecodes.clear()
+  urlsByFilePath.clear()
 }
 
 export function getPreloadStats() {

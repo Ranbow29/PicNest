@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
 import { useLibrary } from '../stores/library'
-import { fileUrl } from '../api'
+import { api, fileUrl } from '../api'
 import { isTextPath, isVideoPath } from '../lib/fileKinds'
 
 // 右侧详情浮窗（Eagle 式）：图片单选 / 图片多选 / 文件夹单选 / 文件夹多选 四态
@@ -47,6 +47,18 @@ const thumbSrc = (im) => {
   if (isTextPath(im.file_path) || isVideoPath(im.file_path)) return '' // 文本/视频无缩略图时不直链
   return fileUrl(im.file_path) + '?v=' + ver
 }
+/* 侧栏 260px 预览框优先吃 1024px 高清缩略图 / 400px 缩略图，严禁点选大图时白白解码 8K 原图 */
+const previewSrc = (im) => {
+  if (!im) return ''
+  const ver = im.modify_time || 0
+  const rawDisp = lib.displayThumbs?.[im.file_path]
+  const disp = typeof rawDisp === 'string' ? rawDisp : rawDisp?.p
+  if (disp) return fileUrl(disp) + '?v=' + ver
+  if (im.thumbnail_path && im.thumbnail_path !== 'SKIP') {
+    return fileUrl(im.thumbnail_path) + '?v=' + ver
+  }
+  return fullSrc(im)
+}
 
 /* ---------- 单选图片 ---------- */
 const editingName = ref(false)
@@ -76,15 +88,19 @@ async function commitName() {
 /* 注释 / URL（Eagle 式输入框，防抖保存） */
 const meta = ref({ annotation: '', url: '' })
 const loadedFor = ref('')
-watch(() => lib.selectedPath, async (p) => {
+let metaFetchTimer = 0
+watch(() => lib.selectedPath, (p) => {
+  clearTimeout(metaFetchTimer)
   meta.value = { annotation: '', url: '' }
   loadedFor.value = p || ''
   if (!p) return
-  try {
-    const r = await window.picrand?.picnestGetImageMeta?.(p)
-    if (lib.selectedPath !== p) return
-    if (r) meta.value = r
-  } catch { /* 静默 */ }
+  metaFetchTimer = setTimeout(async () => {
+    try {
+      const r = await window.picrand?.picnestGetImageMeta?.(p)
+      if (lib.selectedPath !== p) return
+      if (r) meta.value = r
+    } catch { /* 静默 */ }
+  }, 75)
 }, { immediate: true })
 let saveTimer = null
 function queueSave() {
@@ -100,12 +116,14 @@ function queueSave() {
    缓存里的空数组（ensurePalettes 对 SKIP/失败项标的）不能当作“已有色板”，否则永远显示 — */
 const palette = ref([])
 const paletteLoading = ref(false)
-/* 预览图加载兜底：原图失败→缩略图；缩略图也失败→后缀占位（大图 PNG 偶发解码失败） */
+/* 预览图加载兜底：缩略图失败→原图；原图也失败→后缀占位 */
 const previewFallback = ref(false)
 const previewDead = ref(false)
 function onPreviewError() {
   const im = img.value
-  if (!previewFallback.value && im?.thumbnail_path && im.thumbnail_path !== 'SKIP') {
+  const cur = previewSrc(im)
+  const full = im ? fullSrc(im) : ''
+  if (!previewFallback.value && full && cur !== full) {
     previewFallback.value = true
     return
   }
@@ -127,7 +145,9 @@ watch(() => lib.selectedPath, (p, old) => {
     echoTimer = setTimeout(() => { echoPulse.value = false }, 260)
   })
 })
-watch(() => lib.selectedPath, async (p) => {
+let paletteFetchTimer = 0
+watch(() => lib.selectedPath, (p) => {
+  clearTimeout(paletteFetchTimer)
   palette.value = []
   if (!p) { paletteLoading.value = false; return }
   if (isTextPath(p)) { paletteLoading.value = false; return } // 文本无色板，不白跑 IPC
@@ -140,22 +160,50 @@ watch(() => lib.selectedPath, async (p) => {
     return
   }
   paletteLoading.value = true
-  try {
-    const r = await window.picrand?.computeColorAnalysis?.(p)
-    if (lib.selectedPath !== p) return
-    const dom = r?.dominantColors || []
-    /* 回写 store：详情现算的色板也要进索引，否则点这里色板做「精确命中保原图」时查不到自己 */
-    if (dom.length) lib.palettes[p] = dom.map((c) => ({ r: c.r, g: c.g, b: c.b, percent: c.percent }))
-    palette.value = dom.slice(0, 9).map((c) => ({ color: [c.r, c.g, c.b], ratio: c.percent }))
-  } catch {
-    if (lib.selectedPath === p) palette.value = []
-  } finally {
-    if (lib.selectedPath === p) paletteLoading.value = false
-  }
+  paletteFetchTimer = setTimeout(async () => {
+    try {
+      const r = await window.picrand?.computeColorAnalysis?.(p)
+      if (lib.selectedPath !== p) return
+      const dom = r?.dominantColors || []
+      /* 回写 store：详情现算的色板也要进索引，否则点这里色板做「精确命中保原图」时查不到自己 */
+      if (dom.length) lib.palettes[p] = dom.map((c) => ({ r: c.r, g: c.g, b: c.b, percent: c.percent }))
+      palette.value = dom.slice(0, 9).map((c) => ({ color: [c.r, c.g, c.b], ratio: c.percent }))
+    } catch {
+      if (lib.selectedPath === p) palette.value = []
+    } finally {
+      if (lib.selectedPath === p) paletteLoading.value = false
+    }
+  }, 75)
 }, { immediate: true })
 
-const sections = ref({ info: true, palette: true, rating: true, tags: true, folder: true, locate: true })
+const sections = ref({ info: true, aigc: true, palette: true, rating: true, tags: true, folder: true, locate: true })
 const toggle = (k) => { sections.value[k] = !sections.value[k] }
+
+/* PNG AIGC / ComfyUI / WebUI 元数据轻量透视（仅扫 PNG 头部块，不解码像素，<1ms） */
+const aigcMeta = ref(null)
+const aigcCopied = ref('')
+let aigcFetchTimer = 0
+watch(() => lib.selectedPath, (p) => {
+  clearTimeout(aigcFetchTimer)
+  aigcMeta.value = null
+  aigcCopied.value = ''
+  if (!p || extLabel(p) !== 'PNG') return
+  aigcFetchTimer = setTimeout(async () => {
+    try {
+      const r = await api.getImageAigcMeta(p)
+      if (lib.selectedPath !== p) return
+      if (r?.ok && r.hasMeta) aigcMeta.value = r
+    } catch { /* 静默 */ }
+  }, 90)
+}, { immediate: true })
+async function copyAigcText(text, label) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    aigcCopied.value = label
+    setTimeout(() => { if (aigcCopied.value === label) aigcCopied.value = '' }, 1600)
+  } catch { /* 静默 */ }
+}
 
 /* 点色板 = 以此色筛选 */
 function filterByPaletteColor(color) {
@@ -273,12 +321,15 @@ async function removeCurrentTag(tag) {
 watch(() => lib.selectedPath, () => { tagDraft.value = '' })
 const multiMeta = ref({ annotation: '', url: '' })
 const multiNote = ref('')
-watch(() => lib.selectedPaths.join('|'), () => {
-  multiMeta.value = { annotation: '', url: '' }
-  multiNote.value = ''
-  moveOpen.value = false
-  moveNote.value = ''
-})
+watch(
+  () => [lib.selectedPaths.length, lib.selectedPaths[0] || '', lib.selectedPaths[lib.selectedPaths.length - 1] || ''],
+  () => {
+    multiMeta.value = { annotation: '', url: '' }
+    multiNote.value = ''
+    moveOpen.value = false
+    moveNote.value = ''
+  },
+)
 async function applyMultiMeta(field) {
   const val = String(multiMeta.value[field] || '').trim()
   if (!val || !multiImages.value.length) return
@@ -409,7 +460,7 @@ async function exportFolder() {
     <!-- ========== 单选图片 ========== -->
     <template v-if="mode === 'img' && img">
       <div class="preview" :key="img.file_path">
-        <img v-if="!previewDead && !isTextImg && !isVideoImg" :src="previewFallback ? thumbSrc(img) : fullSrc(img)"
+        <img v-if="!previewDead && !isTextImg && !isVideoImg" :src="previewFallback ? fullSrc(img) : previewSrc(img)"
              :class="{ gray: lib.grayscaleMode }" loading="lazy" decoding="async" draggable="false" @error="onPreviewError" />
         <img v-else-if="!previewDead && img.thumbnail_path && img.thumbnail_path !== 'SKIP'" :src="thumbSrc(img)"
              :class="{ gray: lib.grayscaleMode }" loading="lazy" decoding="async" draggable="false" @error="onPreviewError" />
@@ -431,6 +482,35 @@ async function exportFolder() {
           <div class="kv"><span>文件大小</span><b>{{ fmtSize(img.file_size) }}</b></div>
           <div class="kv"><span>格式</span><b>{{ extLabel(img.file_path) }}</b></div>
           <div class="kv"><span>修改日期</span><b>{{ fmtDate(img.modify_time) }}</b></div>
+        </div>
+      </div>
+
+      <div class="sec" v-if="aigcMeta && aigcMeta.hasMeta">
+        <div class="sec-head" @click="toggle('aigc')">
+          <span>生成参数 · {{ aigcMeta.source || 'PNG' }}</span>
+          <i>{{ sections.aigc ? '▾' : '▸' }}</i>
+        </div>
+        <div v-show="sections.aigc" class="sec-body">
+          <div v-for="(kv, idx) in (aigcMeta.summary || [])" :key="idx" class="kv">
+            <span>{{ kv.label }}</span>
+            <b class="aigc-val" :title="kv.value">{{ kv.value }}</b>
+          </div>
+          <div v-if="aigcMeta.positive" class="aigc-block">
+            <div class="aigc-sub">正向提示词</div>
+            <div class="aigc-text">{{ aigcMeta.positive }}</div>
+          </div>
+          <div v-if="aigcMeta.negative" class="aigc-block">
+            <div class="aigc-sub">负向提示词</div>
+            <div class="aigc-text neg">{{ aigcMeta.negative }}</div>
+          </div>
+          <div class="aigc-actions">
+            <button v-if="aigcMeta.positive" class="move-btn" @click="copyAigcText(aigcMeta.positive, 'pos')">
+              {{ aigcCopied === 'pos' ? '已复制 ✓' : '复制正向词' }}
+            </button>
+            <button v-if="aigcMeta.rawText" class="move-btn" @click="copyAigcText(aigcMeta.rawText, 'raw')">
+              {{ aigcCopied === 'raw' ? '已复制 ✓' : '复制原始参数' }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -726,6 +806,17 @@ async function exportFolder() {
 .kv { display: flex; justify-content: space-between; padding: 3px 0; font-size: 12px; }
 .kv span { color: var(--text-2); }
 .kv b { font-weight: 500; font-variant-numeric: tabular-nums; }
+.aigc-val { max-width: 165px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.aigc-block { margin-top: 6px; }
+.aigc-sub { font-size: 11px; color: var(--text-2); margin-bottom: 3px; }
+.aigc-text {
+  max-height: 84px; overflow-y: auto; padding: 6px 8px; border-radius: 7px;
+  background: var(--bg-2); border: 1px solid var(--border);
+  font-size: 11px; line-height: 1.45; color: var(--text);
+  word-break: break-word; user-select: text;
+}
+.aigc-text.neg { color: var(--text-2); max-height: 54px; }
+.aigc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 
 .folder-chip {
   display: inline-block; padding: 4px 10px; border-radius: 8px;

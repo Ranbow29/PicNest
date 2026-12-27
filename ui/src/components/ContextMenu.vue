@@ -1,6 +1,8 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
 import { useLibrary } from '../stores/library'
+import { api } from '../api'
+import { isTextPath, isVideoPath } from '../lib/fileKinds'
 
 const lib = useLibrary()
 const menu = computed(() => lib.contextMenu)
@@ -89,6 +91,19 @@ const items = computed(() => {
       label: (lib.brief.open ? '✓ ' : '') + '简报模式',
       run: () => (lib.brief.open ? lib.closeBrief() : lib.openBrief(menu.value.image.file_path)),
     },
+    ...(!isTextPath(menu.value.image.file_path) && !isVideoPath(menu.value.image.file_path) ? [{
+      key: 'pinDesktop',
+      label: '📌 置顶贴图到桌面',
+      run: async () => {
+        const p = menu.value.image?.file_path
+        if (!p) return
+        try {
+          const r = await api.pinFromFile(p)
+          if (r?.ok) lib.showNote?.('已置顶贴图到桌面（Alt+滚轮调透明 / T 穿透描图）')
+          else if (r?.error) lib.showNote?.(r.error)
+        } catch {}
+      },
+    }] : []),
     { key: 'gray', label: (lib.grayscaleMode ? '✓ ' : '') + '黑白预览', run: () => lib.toggleGrayscale() },
     { key: 'copy', label: '复制', run: () => {
       const path = menu.value.image.file_path

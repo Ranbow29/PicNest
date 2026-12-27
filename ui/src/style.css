@@ -238,3 +238,10 @@ body::before {
   transition: opacity 0.28s ease;
 }
 #app { position: relative; z-index: 1; }
+
+/* 窗口失焦或被全屏创作软件遮挡时，全局冻结所有 CSS 无限动画（如黑曜悬停流光），实现后台零 GPU 合成唤醒 */
+:root[data-app-active="0"] *,
+:root[data-app-active="0"] *::before,
+:root[data-app-active="0"] *::after {
+  animation-play-state: paused !important;
+}

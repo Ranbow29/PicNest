@@ -122,6 +122,23 @@ pub(crate) fn mark_removed_inner(conn: &rusqlite::Connection, paths: &[PathBuf])
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    // 预取已登记根目录，用 dir_rel 复合索引取代全表 COLLATE NOCASE / substr 扫描
+    let roots: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, path FROM folders ORDER BY LENGTH(path) DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+    let find_root = |p: &str| -> Option<(i64, &str)> {
+        roots
+            .iter()
+            .find(|(_, rp)| path_belongs_to_root(p, rp))
+            .map(|(id, rp)| (*id, rp.as_str()))
+    };
+
     for p in paths {
         match std::fs::symlink_metadata(p) {
             Ok(_) => continue,
@@ -129,30 +146,61 @@ pub(crate) fn mark_removed_inner(conn: &rusqlite::Connection, paths: &[PathBuf])
             Err(error) => return Err(format!("检查监听路径失败 {}: {error}", p.display())),
         }
         let s = p.to_string_lossy().to_string();
-        let mut updated = tx.execute(
-            "UPDATE images SET deleted_at = ?1 \
-             WHERE file_path = ?2 AND deleted_at IS NULL",
-            rusqlite::params![now, s],
-        ).map_err(|e| e.to_string())?;
-        if updated == 0 {
-            updated = tx.execute(
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let supported_file = !ext.is_empty() && crate::scanner::is_supported_ext(ext);
+
+        let mut updated = if supported_file || ext.is_empty() {
+            tx.execute(
                 "UPDATE images SET deleted_at = ?1 \
-                 WHERE file_path = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+                 WHERE file_path = ?2 AND deleted_at IS NULL",
                 rusqlite::params![now, s],
-            ).map_err(|e| e.to_string())?;
-        }
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            0
+        };
+
         if updated == 0 {
-            let trimmed = s.trim_end_matches(&['\\', '/'][..]);
-            if !trimmed.is_empty() {
-                let prefix_win = format!("{}\\", trimmed);
-                let prefix_unix = format!("{}/", trimmed);
+            if let Some((fid, root_path)) = find_root(&s) {
+                if supported_file {
+                    // 仅在父目录 dir_rel 索引分桶内做大小写不敏感匹配，绝不扫全库
+                    let parent_rel = crate::db::dir_rel_of(root_path, &s);
+                    updated = tx
+                        .execute(
+                            "UPDATE images SET deleted_at = ?1 \
+                             WHERE folder_id = ?2 AND deleted_at IS NULL AND dir_rel = ?3 \
+                               AND file_path = ?4 COLLATE NOCASE",
+                            rusqlite::params![now, fid, parent_rel, s],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                if updated == 0 {
+                    // 若被删对象是目录：按 dir_rel 精确值与 [rel/, rel0) 区间走 idx_images_nav 索引批量软删
+                    let norm_root = root_path.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                    let norm_p = s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                    if norm_p.len() > norm_root.len() && norm_p.starts_with(&format!("{norm_root}/")) {
+                        let dir_rel = norm_p[norm_root.len() + 1..].to_string();
+                        if !dir_rel.is_empty() {
+                            let sub_lo = format!("{dir_rel}/");
+                            let sub_hi = format!("{dir_rel}0");
+                            tx.execute(
+                                "UPDATE images SET deleted_at = ?1 \
+                                 WHERE folder_id = ?2 AND deleted_at IS NULL \
+                                   AND (dir_rel = ?3 OR (dir_rel >= ?4 AND dir_rel < ?5))",
+                                rusqlite::params![now, fid, dir_rel, sub_lo, sub_hi],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            } else if supported_file {
+                // 兜底：极少数未命中根目录列表的旧行
                 tx.execute(
                     "UPDATE images SET deleted_at = ?1 \
-                     WHERE deleted_at IS NULL \
-                       AND (substr(file_path, 1, length(?2)) = ?2 COLLATE NOCASE \
-                         OR substr(file_path, 1, length(?3)) = ?3 COLLATE NOCASE)",
-                    rusqlite::params![now, prefix_win, prefix_unix],
-                ).map_err(|e| e.to_string())?;
+                     WHERE file_path = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+                    rusqlite::params![now, s],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
     }

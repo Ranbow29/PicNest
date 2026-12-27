@@ -233,6 +233,7 @@ pub fn run() {
             get_media_port,
             get_api_port,
             get_image_meta,
+            get_image_aigc_meta,
             set_image_meta,
             compute_color_analysis,
             build_palettes_step,
@@ -307,6 +308,7 @@ pub fn run() {
             capture::capture_get_hotkey,
             capture::capture_set_hotkey,
             capture::pin_get_info,
+            capture::pin_from_file,
             capture::pin_ready,
             capture::pin_drag_begin,
             capture::pin_drag_move,
@@ -368,11 +370,10 @@ pub fn run() {
                （Electron 自带独立 GPU 进程，没这个困扰） */
             // 2026-11-14 晚 A/B：上面那批 GPU 开关（gpu-rasterization / ignore-gpu-blocklist /
             // zero-copy / CanvasOopRasterization+UseSkiaRenderer）已在下一轮拿掉，跑 WebView2 默认。
+            // 保留关闭 WebView2 自带迷你菜单/PDF 浮层/SmartScreen，但恢复原生窗口遮挡检测与后台 EcoQoS，
+            // 避免画师切去 CSP / Blender 时 PicNest 在后台死占 150~400MB GPU 光栅瓦片与 CPU 唤醒。
             let mut args = String::from(
-                "--disable-background-timer-throttling \
-                 --disable-renderer-backgrounding \
-                 --disable-backgrounding-occluded-windows \
-                 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion ",
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection ",
             );
             /*
             let mut args = String::from(
@@ -494,12 +495,31 @@ pub fn run() {
             watcher::start(win.app_handle().clone(), roots_for_watch);
             let c_data_dir = cdp_data_base.clone();
             let c_db_path = win.state::<AppState>().db_path.clone();
-            collector::start_collector_server(c_data_dir, c_db_path, win.app_handle().clone());
+            collector::start_collector_server(c_data_dir, c_db_path.clone(), win.app_handle().clone());
             capture::start_hotkey_listener(app.handle().clone());
+            // 定期检测 WAL 体积，超过 4MB 时做非阻塞 PASSIVE checkpoint，防止长跑膨胀
+            let db_for_wal = win.state::<AppState>().db.clone();
+            let wal_path = c_db_path.with_extension("db-wal");
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(600));
+                let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+                if wal_len > 4 * 1024 * 1024 {
+                    commands::checkpoint_wal(&db_for_wal, false);
+                }
+            });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    commands::checkpoint_wal(&state.db, true);
+                } else {
+                    commands::clear_read_pool();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

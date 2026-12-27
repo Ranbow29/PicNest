@@ -197,6 +197,7 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
         "CREATE INDEX IF NOT EXISTS idx_images_deleted ON images(deleted_at);
          CREATE INDEX IF NOT EXISTS idx_images_folder_deleted ON images(folder_id, deleted_at, trash_group);
          CREATE INDEX IF NOT EXISTS idx_images_last_opened ON images(last_opened_at);
+         CREATE INDEX IF NOT EXISTS idx_images_recent ON images(folder_id, deleted_at, last_opened_at DESC);
          CREATE INDEX IF NOT EXISTS idx_images_folder_size ON images(folder_id, size) WHERE deleted_at IS NULL;",
     )?;
 

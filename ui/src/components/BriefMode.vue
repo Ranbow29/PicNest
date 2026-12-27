@@ -6,6 +6,7 @@ import { useLibrary } from '../stores/library'
 import { fileUrl, api } from '../api'
 import { isTextPath, isVideoPath, extOf } from '../lib/fileKinds'
 import { renderAmbientBlur } from '../lib/ambientBlur'
+import { appActive } from '../lib/appActivity'
 import {
   isPreviewableImage,
   getCachedPreviewPath,
@@ -41,8 +42,11 @@ const kind = computed(() => {
   const p = lib.brief.path
   return isVideoPath(p) ? 'video' : isTextPath(p) ? 'text' : 'image'
 })
-const meta = computed(() => lib.images.find((i) => i.file_path === lib.brief.path) || null)
-const isPsd = computed(() => extOf(lib.brief.path) === '.psd')
+const meta = computed(() => lib.imageMap.get(lib.brief.path) || null)
+const isPsd = computed(() => {
+  const e = extOf(lib.brief.path)
+  return e === '.psd' || e === '.psb' || e === '.clip'
+})
 const orderList = computed(() => (lib.gridOrder?.length ? lib.gridOrder : lib.filteredImages.map((i) => i.file_path)))
 const idx = computed(() => Math.max(0, orderList.value.indexOf(lib.brief.path)))
 const briefEl = ref(null)
@@ -169,8 +173,16 @@ function updateSeek(e) {
   }
 }
 
-/* 简报显示 2048 视口预览，放大到 2× 才换原图：大图平移只合成小纹理 */
-const useFull = computed(() => (lib.brief.scale || 1) >= 2)
+/* 简报显示 2048 视口预览，按物理像素阈值（含 DPR）超 2150px 自动切换原图，4K 高分屏不再发糊 */
+const useFull = computed(() => {
+  const s = lib.brief.scale || 1
+  const m = meta.value
+  if (m?.width && m?.height) {
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1
+    return s * Math.max(m.width, m.height) * dpr > 2150
+  }
+  return s >= 2
+})
 const noCanvas = computed(() => {
   const ext = extOf(lib.brief.path)
   return ext === '.gif' || ext === '.svg' // 保留 GIF 动画 / SVG 矢量，不塞进 canvas
@@ -214,7 +226,7 @@ watch(() => lib.brief.path, async (p) => {
   isSeeking.value = false
   vid.cur = 0
   vid.playing = true
-  psdLoading.value = extOf(p) === '.psd'
+  psdLoading.value = isPsd.value
   if (!psdLoading.value) return
   try {
     const res = await api.psdPreview(p)
@@ -358,7 +370,8 @@ const intervalSec = ref(Number(localStorage.getItem('picnest.briefInterval')) ||
 const topRightHover = ref(false)
 let autoTimer = null
 
-const isUnzoomed = computed(() => Math.abs((lib.brief.scale || 1) - 1) < 0.01 && !(lib.brief.tx || 0) && !(lib.brief.ty || 0))
+const kbSuppressed = ref(false)
+const isUnzoomed = computed(() => !kbSuppressed.value && Math.abs((lib.brief.scale || 1) - 1) < 0.01 && !(lib.brief.tx || 0) && !(lib.brief.ty || 0))
 const kbClass = computed(() => (kenBurnsOn.value && isUnzoomed.value && kind.value === 'image' ? `kb kb-${idx.value % 4}` : ''))
 
 function toggleKenBurns() {
@@ -389,20 +402,40 @@ function stepAutoNext() {
 }
 function resetAutoTimer() {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null }
-  if (autoPlay.value && lib.brief.open) {
+  if (autoPlay.value && lib.brief.open && appActive.value) {
     autoTimer = setInterval(stepAutoNext, intervalSec.value * 1000)
   }
 }
+function cleanupBriefVideo() {
+  if (videoEl.value) {
+    try {
+      videoEl.value.pause()
+      videoEl.value.removeAttribute('src')
+      videoEl.value.load()
+    } catch (e) {}
+  }
+}
+let briefVideoPausedByBlur = false
+watch(appActive, (active) => {
+  resetAutoTimer()
+  const v = videoEl.value
+  if (!v) { briefVideoPausedByBlur = false; return }
+  if (!active) {
+    if (!v.paused) {
+      briefVideoPausedByBlur = true
+      try { v.pause() } catch {}
+    }
+  } else if (briefVideoPausedByBlur && lib.brief.open) {
+    briefVideoPausedByBlur = false
+    try { v.play()?.catch?.(() => {}) } catch {}
+  }
+})
 watch(() => [lib.brief.open, lib.brief.path], ([open]) => {
+  briefVideoPausedByBlur = false
+  kbSuppressed.value = false
   if (!open || kind.value !== 'video') {
     // 退出简报模式或切离视频时：主动释放 D3D11 视频硬件解码器管线与显存交换链
-    if (videoEl.value) {
-      try {
-        videoEl.value.pause()
-        videoEl.value.removeAttribute('src')
-        videoEl.value.load()
-      } catch (e) {}
-    }
+    cleanupBriefVideo()
   }
   if (!open) {
     autoPlay.value = false; topRightHover.value = false; bottomHover.value = false; showRateMenu.value = false
@@ -422,6 +455,7 @@ let downTarget = null
 function onDown(e) {
   if (e.button !== 0) return
   if (e.target.closest?.('.brief-x') || e.target.closest?.('.brief-ctl-bar') || e.target.closest?.('.brief-video-dock')) return
+  kbSuppressed.value = true
   if (storeSyncTimer) { clearTimeout(storeSyncTimer); storeSyncTimer = 0 }
   downTarget = e.target
   pan.active = true
@@ -489,6 +523,7 @@ function onUp(e) {
   }
 }
 function onWheel(e) {
+  kbSuppressed.value = true
   const s0 = live.scale || 1
   const s1 = Math.min(8, Math.max(0.2, s0 * (e.deltaY < 0 ? 1.12 : 1 / 1.12)))
   if (s1 === s0) return
@@ -561,6 +596,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   cancelNeighborPrefetch()
   if (!lib.lightbox.open) clearDecodedPool()
+  cleanupBriefVideo()
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null }
   if (briefResizeRaf) cancelAnimationFrame(briefResizeRaf)
   if (storeSyncTimer) { clearTimeout(storeSyncTimer); storeSyncTimer = 0 }

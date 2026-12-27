@@ -7,6 +7,7 @@ import { isExternalDT as isDnDExternal } from '../lib/dnd'
 import { isVideoPath, isTextPath, extOf } from '../lib/fileKinds'
 import { useTheme } from '../lib/theme'
 import { triggerOriginFrame } from '../lib/motionDirector'
+import { appActive } from '../lib/appActivity'
 import FolderIcon from './FolderIcon.vue'
 
 const lib = useLibrary()
@@ -190,14 +191,23 @@ function onCellDragStart(e, img) {
 const zhCollator = new Intl.Collator('zh', { numeric: true })
 const sortedImages = computed(() => {
   if (lib.pendingSlow) return [] // 超过 200ms 才清空旧图（快切换时保留旧图无缝替换）
-  const arr = [...lib.filteredImages]
+  const base = lib.filteredImages
   const mode = lib.sortMode, asc = lib.sortAsc ? 1 : -1
+  /* 手动排序（默认）或无额外前端重排需求时直接直通，省去万级数组复制与无效 sort 阻塞 */
+  if (mode === 'manual') return base
   if (mode === 'random') {
+    const arr = [...base]
     let seed = lib.randomNonce * 9301 + 49297
     const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280 }
     for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1));[arr[i], arr[j]] = [arr[j], arr[i]] }
     return arr
   }
+  const colorSorted = (lib.filters.color.on || lib.filters.color.gray) && lib.filters.color.value && !lib.filters.color.gray
+  const backendOrdered = !colorSorted && !lib.selectionView && (lib.view === 'all' || lib.view === 'uncategorized')
+  if (backendOrdered && (mode === 'added' || mode === 'mtime' || mode === 'size' || mode === 'rating')) {
+    return base
+  }
+  const arr = [...base]
   const key = (a) => {
     switch (mode) {
       case 'added': return a.id || 0
@@ -481,33 +491,43 @@ watch(
   { immediate: true },
 )
 
-const totalH = computed(() => {
+const maxBottomPrefix = computed(() => {
   const it = items.value
-  const top = contentTop.value
-  if (!it.length) return top + 10
-  let maxBottom = top
-  for (let i = Math.max(0, it.length - 24); i < it.length; i++) {
+  const len = it.length
+  const pref = new Float64Array(len)
+  let maxB = 0
+  for (let i = 0; i < len; i++) {
     const b = it[i].y + it[i].h
-    if (b > maxBottom) maxBottom = b
+    if (b > maxB) maxB = b
+    pref[i] = maxB
   }
-  return Math.max(maxBottom + 40, top + 10)
+  return pref
 })
 
-/* 可视窗口：二分找起点，向后扫到出界 */
+const totalH = computed(() => {
+  const pref = maxBottomPrefix.value
+  const top = contentTop.value
+  if (!pref.length) return top + 10
+  return Math.max(pref[pref.length - 1] + 40, top + 10)
+})
+
+/* 可视窗口：对严格单调的前缀最大底边数组二分找起点，彻底杜绝超长条漫滚到下半截消失 */
 const visible = computed(() => {
   const it = items.value
   if (!it.length) return []
-  const top = scrollTop.value - 400
-  const bottom = scrollTop.value + viewH.value + 400
-  let lo = 0, hi = it.length - 1, start = 0
+  const pref = maxBottomPrefix.value
+  const margin = Math.max(600, Math.round(viewH.value * 0.75))
+  const top = scrollTop.value - margin
+  const bottom = scrollTop.value + viewH.value + margin
+  let lo = 0, hi = it.length - 1, start = it.length
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
-    if (it[mid].y + it[mid].h >= top) { start = mid; hi = mid - 1 }
+    if (pref[mid] >= top) { start = mid; hi = mid - 1 }
     else lo = mid + 1
   }
-  const from = Math.max(0, start - 20)
+  if (start >= it.length) return []
   const out = []
-  for (let i = from; i < it.length; i++) {
+  for (let i = start; i < it.length; i++) {
     if (it[i].y > bottom + 360) break
     if (it[i].y + it[i].h >= top && it[i].y <= bottom) {
       out.push({ ...it[i], gi: i }) // gi = 全局序号：入场波以真实位置排延迟（滚动补挂载不重放）
@@ -613,7 +633,9 @@ function rulerJump(e) {
   const trackH = Math.max(40, r.height - padTop - padBottom)
   const frac = Math.max(0, Math.min((e.clientY - r.top - padTop) / trackH, 1))
   const target = frac * totalH.value - viewH.value / 2
-  viewport.value.scrollTop = Math.max(0, Math.min(target, totalH.value - viewH.value))
+  const clamped = Math.max(0, Math.min(target, Math.max(0, totalH.value - viewH.value)))
+  viewport.value.scrollTop = clamped
+  scrollTop.value = clamped
 }
 function onRulerDown(e) {
   dragRuler = true
@@ -647,14 +669,35 @@ if (typeof window !== 'undefined') {
 
 /* ---------- 缩略图按需补齐（只对可视窗口，带超时兜底防子进程挂起） ---------- */
 const inFlight = new Map() // path -> 时间戳
-/* 1024 高清显示图（第二档）：图片自身宽度 ≥ 240px 就上 1024，
-   400 档只留给 <240px 的小图（400 当唯一低档太小，画师在网格里看细节会糊）。
-   阈值想改就改这一个数。 */
-const DISPLAY_MIN_W = 240
-const displaySrc = reactive({}) // file_path -> 1024 缓存 url
+/* 1024 高清显示图（第二档）：按物理像素需求判定（格子宽 × DPR > 420px 才升档），
+   小格子在 1x/1.5x 屏上 400px 已点对点锐利，盲目升 1024 会把解码显存放大 6.5 倍。 */
+const DISPLAY_PHYS_MIN = 420
+const DISPLAY_CACHE_MAX = 256
+const displaySrc = reactive({}) // file_path -> 1024 缓存路径（有界 LRU）
+const displayOrder = [] // LRU 键队列
 const displayBroken = new Set() // 验证不过的 1024：本会话内不再尝试
 const displayTried = new Set() // 已请求过的（成功与否不重复要同一张）
 let displayBusy = false
+function needsDisplayThumb(item) {
+  const w = item?.w || 0
+  if (!w) return false
+  const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1
+  return w * dpr > DISPLAY_PHYS_MIN
+}
+function rememberDisplaySrc(filePath, displayPath) {
+  if (!filePath || !displayPath) return
+  const idx = displayOrder.indexOf(filePath)
+  if (idx >= 0) displayOrder.splice(idx, 1)
+  displayOrder.push(filePath)
+  displaySrc[filePath] = displayPath
+  while (displayOrder.length > DISPLAY_CACHE_MAX) {
+    const oldest = displayOrder.shift()
+    if (oldest && oldest !== filePath) {
+      delete displaySrc[oldest]
+      displayTried.delete(oldest)
+    }
+  }
+}
 function requestDisplayThumbs(vis) {
   if (displayBusy) return
   const need = vis
@@ -662,7 +705,7 @@ function requestDisplayThumbs(vis) {
       const p = i.file_path
       if (!p || displaySrc[p] || displayTried.has(p)) return false
       if (isTextPath(p) || isVideoPath(p)) return false
-      return (i.w || i.width || 0) >= DISPLAY_MIN_W
+      return needsDisplayThumb(i)
     })
     .map((i) => i.file_path)
     .slice(0, 12)
@@ -680,16 +723,18 @@ function requestDisplayThumbs(vis) {
     try {
       const res = await Promise.race([api.picnestDisplayThumbs(need), timeout])
       if (typeof window !== 'undefined') window.__picDisplayLast = res
-      /* 先自己把 1024 图完整载入一次再交给格子：
-         换源那一瞬旧请求被中止也会吐 error，靠 error 事件分不清是谁坏的，
-         所以改成“先验证后使用，预加载还能直接命中缓存”。 */
+      /* 先验证并等待 im.decode() 完成再切换 displaySrc，彻底消除换源瞬间的 1 帧白/灰闪 */
       const list = (res?.results || []).filter((r) => r?.file_path && r?.display_path)
       let n = 0
       const okFlags = await Promise.all(
         list.map((r) =>
           new Promise((resolve) => {
             const im = new Image()
-            im.onload = () => resolve(true)
+            im.decoding = 'async'
+            im.onload = () => {
+              if (typeof im.decode === 'function') im.decode().then(() => resolve(true)).catch(() => resolve(true))
+              else resolve(true)
+            }
             im.onerror = () => resolve(false)
             im.src = fileUrl(r.display_path)
           })
@@ -697,7 +742,7 @@ function requestDisplayThumbs(vis) {
       )
       list.forEach((r, i) => {
         if (okFlags[i]) {
-          displaySrc[r.file_path] = r.display_path
+          rememberDisplaySrc(r.file_path, r.display_path)
           n++
         } else {
           displayBroken.add(r.file_path)
@@ -708,16 +753,13 @@ function requestDisplayThumbs(vis) {
         window.__picDisplayKeysAfter = Object.keys(displaySrc).length
       }
     } catch (e) {
-      // 记录一下，避免出错时静默不生成（排查用：window.__picDisplayErr）
       if (typeof window !== 'undefined') window.__picDisplayErr = String(e)
     } finally {
       displayBusy = false
-      // 超时没拿到结果：把标记撒回去，下一次还能重试
       if (timedOut) for (const p of need) displayTried.delete(p)
-      // 还有没补完的：下一拍再来一批，不要一次扔上百张把滚动拖卡
       const rest = visible.value.some(
         (i) =>
-          (i.w || i.width || 0) >= DISPLAY_MIN_W &&
+          needsDisplayThumb(i) &&
           !displaySrc[i.file_path] &&
           !displayTried.has(i.file_path) &&
           !isTextPath(i.file_path) &&
@@ -807,30 +849,36 @@ function retryCellImg(cell) {
   imgFix[cell.file_path] = { mode: 'original', n: (cur.n || 0) + 1 }
 }
 
-const cells = computed(() =>
-  visible.value.map((img) => {
-    // 取源策略：文本/视频不直链；PSD 原生无法解码走缩略图；大格 (>500px) 直出原图（无损细节）；其余小格用 400 缩略图极速出帧
+const cells = computed(() => {
+  let fallbackVideoQuota = 8 // 限制无封面视频同屏 <video> 兜底数量，防打爆 Chromium WebMediaPlayer 上限
+  return visible.value.map((img) => {
     const isVideo = isVideoPath(img.file_path)
     const isText = isTextPath(img.file_path)
     const ext = extOf(img.file_path).toLowerCase()
-    const isPsd = ext === '.psd' || ext === '.psb'
+    const isNonBrowserImg = ext === '.psd' || ext === '.psb' || ext === '.clip'
     const hasThumb = img.thumbnail_path && img.thumbnail_path !== 'SKIP'
     const ver = img.modify_time || 0
     const fx = imgFix[img.file_path]
     const withVer = (u) => (u ? `${u}?v=${ver}` : '')
+    const generating = inFlight.has(img.file_path)
     let src = ''
     let srcKind = ''
+    let allowVideoFallback = false
     if (isText) {
       if (hasThumb) { src = withVer(fileUrl(img.thumbnail_path)); srcKind = 'thumb' }
     } else if (isVideo) {
       if (hasThumb) { src = withVer(fileUrl(img.thumbnail_path)); srcKind = 'thumb' }
-      else { src = ''; srcKind = 'video' }
+      else {
+        src = ''; srcKind = 'video'
+        if (!generating && fallbackVideoQuota > 0) {
+          allowVideoFallback = true
+          fallbackVideoQuota--
+        }
+      }
     } else if (fx?.mode === 'error') {
       src = ''
       srcKind = 'error'
-    } else if ((img.w || img.width || 0) >= DISPLAY_MIN_W && displaySrc[img.file_path] && !displayBroken.has(img.file_path)) {
-      // 第二档 1024 优先于任何降级状态：400 没生成或曾经失败时，1024 一就绪就该顶上
-      // 注意：displaySrc 存的是磁盘路径，必须过 fileUrl 才能当 src 用
+    } else if (needsDisplayThumb(img) && displaySrc[img.file_path] && !displayBroken.has(img.file_path)) {
       src = withVer(fileUrl(displaySrc[img.file_path]))
       srcKind = 'display'
     } else if (fx?.mode === 'thumb' && hasThumb) {
@@ -839,16 +887,16 @@ const cells = computed(() =>
     } else if (fx?.mode === 'original') {
       src = withVer(fileUrl(img.file_path)) + (fx.n ? `&r=${fx.n}` : '')
       srcKind = 'original'
-    } else if (isPsd) {
+    } else if (isNonBrowserImg) {
       if (hasThumb) { src = withVer(fileUrl(img.thumbnail_path)); srcKind = 'thumb' }
-      else { src = ''; srcKind = 'error' }
-    } else if ((img.w || img.width || 0) >= DISPLAY_MIN_W) {
-      // 1024 还在生成：先用 400 顶上（没有 400 就先直出原图），好了自动换
-      if (hasThumb) { src = withVer(fileUrl(img.thumbnail_path)); srcKind = 'thumb' }
-      else { src = withVer(fileUrl(img.file_path)); srcKind = 'original' }
+      else { src = ''; srcKind = generating ? 'loading' : 'error' }
     } else if (hasThumb) {
       src = withVer(fileUrl(img.thumbnail_path))
       srcKind = 'thumb'
+    } else if (generating || (img.file_size || 0) > 6 * 1024 * 1024) {
+      // 400px 缩略图正在生成中，或原图 >6MB：网格严禁直拉 8K 原图，等待批次缩略图落位
+      src = ''
+      srcKind = 'loading'
     } else {
       src = withVer(fileUrl(img.file_path))
       srcKind = 'original'
@@ -859,7 +907,7 @@ const cells = computed(() =>
       : (isVideo ? '视频' : (img.width && img.height ? `${img.width} × ${img.height}` : ''))
     let formatBadge = ''
     if (isVideo) formatBadge = ext.slice(1).toUpperCase()
-    else if (['.psd', '.gif', '.webp', '.svg', '.avif'].includes(ext)) {
+    else if (['.psd', '.psb', '.clip', '.gif', '.webp', '.svg', '.avif'].includes(ext)) {
       formatBadge = ext.slice(1).toUpperCase()
     } else if (isText) {
       formatBadge = ext.slice(1).toUpperCase()
@@ -868,6 +916,7 @@ const cells = computed(() =>
       ...img,
       src,
       srcKind,
+      allowVideoFallback,
       isText,
       isVideo,
       formatBadge,
@@ -876,7 +925,7 @@ const cells = computed(() =>
       info: res ? `${lib.dispName(img.file_name)}  ${res}` : lib.dispName(img.file_name),
     }
   })
-)
+})
 
 /* 视频悬停静音微预览：鼠标悬停 350ms 自动轻量播放，移出即销毁 */
 const hoverVideoPath = ref('')
@@ -895,6 +944,13 @@ function onCellPointerLeave(img) {
     hoverVideoPath.value = ''
   }
 }
+/* 窗口失焦或被遮挡时立即销毁悬停预览视频，避免 Alt+Tab 切走后在后台无限硬解 */
+watch(appActive, (active) => {
+  if (!active) {
+    clearTimeout(hoverVideoTimer)
+    if (hoverVideoPath.value) hoverVideoPath.value = ''
+  }
+})
 
 /* 选择：Shift=范围（按 filteredImages 可见顺序），Alt/Ctrl=加选/减选 */
 const selectedSet = computed(() => new Set(lib.selectedPaths))
@@ -1328,9 +1384,9 @@ onBeforeUnmount(() => {
             loop
             playsinline
           />
-          <img v-else-if="img.src" :src="img.src" loading="lazy" decoding="async" draggable="false" @load="markImgReady" @error="onCellImgError(img, $event)" />
+          <img v-else-if="img.src" :src="img.src" decoding="async" draggable="false" @load="markImgReady" @error="onCellImgError(img, $event)" />
           <video
-            v-else-if="img.isVideo"
+            v-else-if="img.isVideo && img.allowVideoFallback"
             class="cell-video-poster"
             :src="fileUrl(img.file_path) + '#t=0.001'"
             preload="metadata"
@@ -1376,8 +1432,7 @@ onBeforeUnmount(() => {
 .drag-image { position: fixed; left: -200px; top: -200px; width: 96px; height: 96px; pointer-events: none; }
 .grid-viewport {
   flex: 1; overflow-y: auto; overflow-x: hidden;
-  transition: padding-right 0.26s cubic-bezier(0.16, 1, 0.3, 1);
-  padding: 0 calc(6px + var(--insp-reserve, 0px)) 20px 26px; /* 右缘：滑尺 6 + 详情浮岛让位 */
+  padding: 0 calc(6px + var(--insp-reserve, 0px)) 20px 26px; /* 右缘：滑尺 6 + 详情浮岛让位（不做 padding 过渡，避免开关详情触发 16 帧全量瀑布流重排） */
   position: relative;
   contain: layout style; /* 阻止视口内部频繁重排穿透溢出到主面板 */
 }
@@ -1474,9 +1529,7 @@ onBeforeUnmount(() => {
   line-height: 1;
   letter-spacing: 0.5px;
   color: rgba(255, 255, 255, 0.92);
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(18, 18, 22, 0.82);
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 4px;
   pointer-events: none;
@@ -1559,7 +1612,6 @@ onBeforeUnmount(() => {
   border: 1px solid var(--dpc-cue-border, rgba(138, 124, 104, 0.20));
   color: var(--dpc-cue-text, #7a6e5b);
   font-size: 11px; font-weight: 500;
-  backdrop-filter: blur(4px);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
 }
 .dpc-lock {

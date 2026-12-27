@@ -308,10 +308,10 @@ mod win32_drag {
             l_param: isize,
         ) -> isize;
         fn PeekMessageW(
-            lp_msg: *mut WinMsg,
-            h_wnd: *mut c_void,
-            w_msg_filter_min: u32,
-            w_msg_filter_max: u32,
+            lp_msg: *mut c_void,
+            hwnd: isize,
+            w_msg_min: u32,
+            w_msg_max: u32,
             w_remove_msg: u32,
         ) -> i32;
         fn MsgWaitForMultipleObjects(
@@ -1014,7 +1014,7 @@ mod win32_drag {
             unsafe {
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 16, QS_ALLINPUT);
                 let mut msg = WinMsg::default();
-                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {}
+                while PeekMessageW(&mut msg as *mut WinMsg as *mut c_void, 0, 0, 0, PM_REMOVE) != 0 {}
             }
             if !active.load(Ordering::SeqCst) {
                 break;

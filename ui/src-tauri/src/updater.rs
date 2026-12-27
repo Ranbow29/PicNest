@@ -696,6 +696,7 @@ pub fn cancel_download() -> Value {
 }
 
 /// 把下载好的 zip 所在目录打开（便携版没有安装器，用户自己解压替换）
+#[allow(dead_code)]
 pub fn reveal_download(file_path: &str) -> Value {
     let p = Path::new(file_path);
     if !p.exists() {

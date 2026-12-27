@@ -277,21 +277,75 @@ pub(crate) fn resolve_download_referer(target: &url::Url, referer: &str) -> Stri
     clean_referer
 }
 
-fn download_media_with_fallbacks(
+struct DownloadedTemp {
+    dir: PathBuf,
+    path: PathBuf,
+    size: u64,
+    content_type: String,
+    used_url: String,
+}
+
+impl Drop for DownloadedTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+enum CollectPayload {
+    Bytes(Vec<u8>),
+    TempFile(DownloadedTemp),
+}
+
+impl CollectPayload {
+    fn len(&self) -> u64 {
+        match self {
+            CollectPayload::Bytes(b) => b.len() as u64,
+            CollectPayload::TempFile(t) => t.size,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn download_media_to_temp_with_fallbacks(
     primary: &str,
     fallbacks: &[String],
     referer: &str,
-) -> Result<(Vec<u8>, String, String), String> {
-    download_media_with_fallbacks_limited_with_proxy(
-        primary,
-        fallbacks,
-        referer,
-        500 * 1024 * 1024,
-        false,
-        crate::security::detect_curl_proxy(),
-    )
+) -> Result<DownloadedTemp, String> {
+    let proxy = crate::security::detect_curl_proxy();
+    let max_bytes = 500 * 1024 * 1024;
+    let mut candidates: Vec<String> = Vec::new();
+    for cand in std::iter::once(primary).chain(fallbacks.iter().map(String::as_str)) {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !candidates.iter().any(|existing| existing == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+        if candidates.len() >= 6 {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Err("缺少有效下载地址".to_string());
+    }
+    let mut last_err = None;
+    for url in candidates {
+        match download_media_curl_to_temp_with_proxy(&url, referer, max_bytes, false, proxy.clone()) {
+            Ok(mut dl) => {
+                dl.used_url = url;
+                return Ok(dl);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "下载采集资源失败".to_string()))
 }
 
+#[cfg(test)]
 pub(crate) fn download_media_with_fallbacks_limited_with_proxy(
     primary: &str,
     fallbacks: &[String],
@@ -348,18 +402,26 @@ pub(crate) fn download_media_curl_limited(
     download_media_curl_limited_with_proxy(src, referer, max_bytes, allow_loopback_test, proxy)
 }
 
-fn download_media_curl_limited_with_proxy(
+fn download_media_curl_to_temp_with_proxy(
     src: &str,
     referer: &str,
     max_bytes: usize,
     allow_loopback_test: bool,
     proxy: Option<String>,
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<DownloadedTemp, String> {
     let proxy_enabled = proxy.is_some();
     let mut current = crate::security::validate_download_url(src, allow_loopback_test, proxy_enabled)?;
     let temp_root = std::env::temp_dir().join(format!("picnest_collect_{}", crate::security::random_hex(12)?));
     fs::create_dir(&temp_root).map_err(|e| format!("创建下载临时目录失败: {}", e))?;
-    let _guard = defer_cleanup(&temp_root);
+    struct OwnedDirGuard(Option<PathBuf>);
+    impl Drop for OwnedDirGuard {
+        fn drop(&mut self) {
+            if let Some(d) = self.0.take() {
+                let _ = fs::remove_dir_all(d);
+            }
+        }
+    }
+    let mut guard = OwnedDirGuard(Some(temp_root.clone()));
     let hdr_path = temp_root.join("headers.tmp");
     let body_path = temp_root.join("body.tmp");
 
@@ -378,7 +440,7 @@ fn download_media_curl_limited_with_proxy(
         cmd.arg("-s")
             .arg("-S")
             .arg("--max-time")
-            .arg("15")
+            .arg("30")
             .arg("--max-filesize")
             .arg(max_bytes.to_string())
             .arg("-A")
@@ -443,42 +505,53 @@ fn download_media_curl_limited_with_proxy(
             return Err(format!("远程服务器返回 HTTP {}", status));
         }
 
-        let file = File::open(&body_path).map_err(|e| format!("读取临时文件失败: {}", e))?;
-        let mut bytes = Vec::new();
-        file.take(max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("读取下载文件失败: {}", e))?;
-        if bytes.len() > max_bytes {
+        // 流式校验体积与前 64 字节魔数，不再把最高 500MB 的下载内容整个读进 Vec<u8> 内存！
+        let meta = fs::metadata(&body_path).map_err(|e| format!("读取临时文件失败: {}", e))?;
+        let file_len = meta.len();
+        if file_len > max_bytes as u64 {
             return Err("文件超过采集大小上限".to_string());
         }
-        if bytes.is_empty() {
+        if file_len == 0 {
             return Err("采集数据为空 (0 字节)".to_string());
         }
-        let head = &bytes[..std::cmp::min(bytes.len(), 64)];
-        let head_str = String::from_utf8_lossy(head).to_ascii_lowercase();
+        let mut head_buf = [0u8; 64];
+        let mut f = File::open(&body_path).map_err(|e| format!("打开临时文件失败: {}", e))?;
+        let n = f.read(&mut head_buf).map_err(|e| format!("读取下载头失败: {}", e))?;
+        let head_str = String::from_utf8_lossy(&head_buf[..n]).to_ascii_lowercase();
         if head_str.starts_with("<!doctype")
             || head_str.starts_with("<html")
             || head_str.starts_with("<?xml")
         {
             return Err("远程服务器返回了网页而非媒体流".to_string());
         }
-        return Ok((bytes, content_type));
+        // 成功交接目录所有权给 DownloadedTemp（退出时 Drop 自动清理）
+        guard.0 = None;
+        return Ok(DownloadedTemp {
+            dir: temp_root,
+            path: body_path,
+            size: file_len,
+            content_type,
+            used_url: current.to_string(),
+        });
     }
     Err("下载重定向次数过多".to_string())
 }
 
-struct CleanGuard<'a> {
-    dir: &'a Path,
-}
-
-impl<'a> Drop for CleanGuard<'a> {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.dir);
-    }
-}
-
-fn defer_cleanup<'a>(dir: &'a Path) -> CleanGuard<'a> {
-    CleanGuard { dir }
+fn download_media_curl_limited_with_proxy(
+    src: &str,
+    referer: &str,
+    max_bytes: usize,
+    allow_loopback_test: bool,
+    proxy: Option<String>,
+) -> Result<(Vec<u8>, String), String> {
+    let dl = download_media_curl_to_temp_with_proxy(src, referer, max_bytes, allow_loopback_test, proxy)?;
+    let mut bytes = Vec::with_capacity(dl.size as usize);
+    File::open(&dl.path)
+        .map_err(|e| format!("读取临时文件失败: {}", e))?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取下载文件失败: {}", e))?;
+    Ok((bytes, dl.content_type.clone()))
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -578,13 +651,13 @@ fn build_folder_tree(root_abs: &Path, rel: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn check_duplicates(
+fn check_duplicates_payload(
     conn: &rusqlite::Connection,
     folder_id: i64,
     root_path: &Path,
-    buf: &[u8],
+    payload: &CollectPayload,
 ) -> Vec<serde_json::Value> {
-    let size = buf.len() as i64;
+    let size = payload.len() as i64;
     let mut stmt = match conn.prepare(
         "SELECT file_path, width, height FROM images WHERE folder_id = ?1 AND size = ?2 AND deleted_at IS NULL LIMIT 8",
     ) {
@@ -603,9 +676,20 @@ fn check_duplicates(
         return Vec::new();
     }
 
-    let target_md5 = match crate::importer::md5_digest_reader(std::io::Cursor::new(buf)) {
-        Ok(m) => m,
-        Err(_) => return Vec::new(),
+    let target_md5 = match payload {
+        CollectPayload::Bytes(buf) => match crate::importer::md5_digest_reader(std::io::Cursor::new(buf)) {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        },
+        CollectPayload::TempFile(t) => {
+            let Ok(f) = File::open(&t.path) else {
+                return Vec::new();
+            };
+            match crate::importer::md5_digest_reader(f) {
+                Ok(m) => m,
+                Err(_) => return Vec::new(),
+            }
+        }
     };
 
     let mut matches = Vec::new();
@@ -741,28 +825,28 @@ pub(crate) fn save_one_item_direct(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let (buf, content_type, matched_src): (Vec<u8>, String, String);
+    let (payload, content_type, matched_src): (CollectPayload, String, String);
 
     if kind == "page" || kind == "screenshot" || (!data_url.is_empty() && src.is_empty()) {
         let (d_buf, d_ct) = parse_data_url(data_url)?;
-        buf = d_buf;
+        payload = CollectPayload::Bytes(d_buf);
         content_type = d_ct;
         matched_src = String::new();
     } else if !src.is_empty() {
-        match download_media_with_fallbacks(
+        match download_media_to_temp_with_fallbacks(
             src,
             &fallback_srcs,
             if referer.is_empty() { url } else { referer },
         ) {
-            Ok((d_buf, d_ct, used_url)) => {
-                buf = d_buf;
-                content_type = d_ct;
-                matched_src = used_url;
+            Ok(dl) => {
+                content_type = dl.content_type.clone();
+                matched_src = dl.used_url.clone();
+                payload = CollectPayload::TempFile(dl);
             }
             Err(e) => {
                 if !data_url.is_empty() {
                     let (d_buf, d_ct) = parse_data_url(data_url)?;
-                    buf = d_buf;
+                    payload = CollectPayload::Bytes(d_buf);
                     content_type = d_ct;
                     matched_src = String::new();
                 } else {
@@ -772,20 +856,20 @@ pub(crate) fn save_one_item_direct(
         }
     } else if !data_url.is_empty() {
         let (d_buf, d_ct) = parse_data_url(data_url)?;
-        buf = d_buf;
+        payload = CollectPayload::Bytes(d_buf);
         content_type = d_ct;
         matched_src = String::new();
     } else {
         return Err("缺少待采集的数据源 (src 或 dataUrl)".to_string());
     }
 
-    if buf.is_empty() {
+    if payload.is_empty() {
         return Err("采集内容为空 (0 字节)".to_string());
     }
 
-    // 查重比对
+    // 查重比对（大文件全程磁盘流式 MD5，不进内存）
     let matches = if !force || overwrite {
-        check_duplicates(conn, root.id, &root_path, &buf)
+        check_duplicates_payload(conn, root.id, &root_path, &payload)
     } else {
         Vec::new()
     };
@@ -839,7 +923,10 @@ pub(crate) fn save_one_item_direct(
     if overwrite_paths.len() > 1 {
         return Err("覆盖操作存在多个重复文件，拒绝自动回收，请先人工确认".to_string());
     }
-    let staged = crate::fs_ops::stage_write_new(&dest_file, &buf)?;
+    let staged = match &payload {
+        CollectPayload::Bytes(buf) => crate::fs_ops::stage_write_new(&dest_file, buf)?,
+        CollectPayload::TempFile(dl) => crate::fs_ops::stage_copy_new(&dl.path, &dest_file)?,
+    };
     let replacement_ids = if overwrite_paths.is_empty() {
         Vec::new()
     } else {
@@ -911,7 +998,7 @@ pub(crate) fn save_one_item_direct(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let file_size = buf.len() as i64;
+    let file_size = payload.len() as i64;
 
     /* dir_rel 必须写：这个列是列表/计数/同步的统一口径。
        之前 INSERT 根本没带这一列，新采集的图落成 NULL ——
@@ -1469,12 +1556,27 @@ pub fn start_collector_server(data_dir: PathBuf, db_path: PathBuf, app_handle: t
             }
         };
 
+        // 有界 8 线程采集池：防止突发大量并发连接创建无限 OS 线程
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(64);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..8 {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let stream = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok(s) = stream else { break };
+                handle_client(s, COLLECT_PORT);
+            });
+        }
+
         for stream in listener.incoming() {
             match stream {
                 Ok(s) => {
-                    std::thread::spawn(move || {
-                        handle_client(s, COLLECT_PORT);
-                    });
+                    if tx.try_send(s).is_err() {
+                        // 队列满时直接丢弃连接释放句柄
+                    }
                 }
                 Err(_) => {}
             }
@@ -1706,6 +1808,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut stream = accept_with_timeout(&listener, Duration::from_secs(5))
                 .map_err(|error| error.to_string())?;
+            // Windows Winsock2 下从非阻塞 listener accept 出的 socket 会继承非阻塞模式，必须显式还原阻塞态
+            let _ = stream.set_nonblocking(false);
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .map_err(|error| error.to_string())?;

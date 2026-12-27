@@ -176,7 +176,6 @@ const clampArt = (v) => Math.max(-0.12, Math.min(v, 1))
 
 <style scoped>
 .anim-ico { display: block; overflow: visible; }
-.anim-ico rect, .anim-ico line, .anim-ico path { will-change: transform; }
 .sb-divider { transition: transform 0.26s var(--ease-overshoot); }
 .sb-divider.collapsed { transform: translateX(-5.4px); }
 </style>

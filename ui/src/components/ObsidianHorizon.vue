@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLibrary } from '../stores/library'
 import { useTheme } from '../lib/theme'
+import { appActive } from '../lib/appActivity'
 
 /* ==========================================================================
    Obsidian Prism 专属光学层（高潮浓彩版）：
@@ -213,7 +214,7 @@ function stopLoop() {
 
 function stepLoop(now) {
   rafId = 0
-  if (document.visibilityState === 'hidden') return
+  if (!appActive.value) return
 
   const dt = prevStepAt > 0 ? Math.min(0.05, Math.max(0.001, (now - prevStepAt) * 0.001)) : 0.016
   prevStepAt = now
@@ -263,7 +264,7 @@ function triggerTide(xRatio = null) {
   }
   risingUntil = now + RISE_MS
   holdUntil = risingUntil + HOLD_MS
-  if (!rafId && document.visibilityState !== 'hidden') {
+  if (!rafId && appActive.value) {
     prevStepAt = now
     rafId = requestAnimationFrame(stepLoop)
   }
@@ -323,13 +324,16 @@ function flushPointer() {
 }
 
 function onPointerMove(e) {
+  if (!appActive.value) return
   ptEvent = e
   if (!ptRaf) ptRaf = requestAnimationFrame(flushPointer)
 }
 
-function onVisibility() {
-  if (document.visibilityState === 'hidden') {
+watch(appActive, (active) => {
+  if (!active) {
     stopLoop()
+    if (ptRaf) { cancelAnimationFrame(ptRaf); ptRaf = 0 }
+    ptEvent = null
     prevStepAt = 0
   } else {
     const now = performance.now()
@@ -339,7 +343,7 @@ function onVisibility() {
       rafId = requestAnimationFrame(stepLoop)
     }
   }
-}
+})
 
 watch(() => [lib.selectedPath, lib.selectedPaths?.length], ([p, len]) => {
   if ((p || len) && performance.now() - lastTriggerAt > 90) {
@@ -365,7 +369,6 @@ onMounted(() => {
   }
   panelEl?.addEventListener('click', onPanelClick, { passive: true })
   document.addEventListener('pointermove', onPointerMove, { passive: true })
-  document.addEventListener('visibilitychange', onVisibility)
   triggerTide(0.5)
 })
 
@@ -377,7 +380,6 @@ onBeforeUnmount(() => {
   panelEl?.style.removeProperty('--op-tide')
   panelEl = null
   document.removeEventListener('pointermove', onPointerMove)
-  document.removeEventListener('visibilitychange', onVisibility)
   if (activeBtn) {
     activeBtn.style.removeProperty('--px')
     activeBtn.style.removeProperty('--py')

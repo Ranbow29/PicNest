@@ -126,6 +126,23 @@ function locKeyOf(s) {
 /* 非响应式模块级颜色距离表：避免 filteredImages getter 在计算时改写 Pinia state 引起响应式依赖抖动 */
 let _colorDistMap = Object.create(null)
 
+function withLoadTimeout(promise, ms, signal, label = '加载') {
+  if (signal?.aborted) return Promise.resolve(null)
+  let timer = null
+  let onAbort = null
+  const race = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}超时，请重试或重启 PicNest`)), ms)
+    if (signal) {
+      onAbort = () => resolve(null)
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+  return Promise.race([promise, race]).finally(() => {
+    if (timer) clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+  })
+}
+
 export const useLibrary = defineStore('library', {
   state: () => ({
     roots: [],            // [{id, path, display_name}]
@@ -250,6 +267,12 @@ export const useLibrary = defineStore('library', {
     canGoBack: (s) => s.navIndex > 0,
     canGoForward: (s) => s.navIndex >= 0 && s.navIndex < s.navHistory.length - 1,
     imageMap: (s) => new Map((s.images || []).map((img) => [img.file_path, img])),
+    imageIndexMap: (s) => {
+      const m = new Map()
+      const arr = s.images || []
+      for (let i = 0; i < arr.length; i++) m.set(arr[i].file_path, i)
+      return m
+    },
     selected(s) {
       return (s.selectedPath && this.imageMap.get(s.selectedPath)) || null
     },
@@ -1103,19 +1126,24 @@ export const useLibrary = defineStore('library', {
         const map = Array.isArray(r?.map) ? r.map : []
         if (!map.length) return r
         if (isCurrentView) {
-          // 本地增量：只改 file_path / thumbnail_path，不动数组顺序、不清选中
+          // 不可变替换 markRaw 元素并更新数组引用，保证 imageMap / selected 与视图同步更新
           const byOld = new Map(map.map((x) => [x.old, x]))
           let touched = false
-          for (const img of this.images) {
+          const nextImages = this.images.map((img) => {
             const hit = byOld.get(img.file_path)
-            if (!hit) continue
-            img.file_path = hit.new
-            // 文件名/显示名也得跟着换，否则界面上还是旧名字（要等重进目录才刷新）
-            img.file_name = String(hit.new).split(/[\\/]/).pop()
-            if (hit.thumb) img.thumbnail_path = hit.thumb
+            if (!hit) return img
             touched = true
-          }
+            return markRaw({
+              ...img,
+              file_path: hit.new,
+              file_name: String(hit.new).split(/[\\/]/).pop(),
+              thumbnail_path: hit.thumb || img.thumbnail_path,
+            })
+          })
           if (touched) {
+            this.images = nextImages
+            if (this.selectedPath && byOld.has(this.selectedPath)) this.selectedPath = byOld.get(this.selectedPath).new
+            if (this.selectedPaths.length) this.selectedPaths = this.selectedPaths.map((p) => byOld.get(p)?.new || p)
             this.suppressWaveUntil = Date.now() + 700
             this.bumpLayoutNow()
           }
@@ -1470,26 +1498,45 @@ export const useLibrary = defineStore('library', {
         if (this.view !== 'trash' && this.trashFolders?.length) this.trashFolders = []
         if (this.selectionView && this.selectedDirs.length > 1) {
           /* 多选文件夹 = 合并内容视图（union 去重，全局排序） */
-          next = await this.imagesInDirs(this.selectedDirs)
+          next = await withLoadTimeout(this.imagesInDirs(this.selectedDirs), 12000, ac.signal, '加载图片列表')
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(next)) throw new Error('加载图片列表失败：响应异常')
         } else if (this.view === 'recent') {
-          next = await api.recent(this.activeRootId, 20000)
+          next = await withLoadTimeout(api.recent(this.activeRootId, 20000), 12000, ac.signal, '加载图片列表')
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(next)) throw new Error('加载最近图片失败：响应异常')
         } else if (this.view === 'random') {
-          next = await window.picrand.picnestRandom(this.activeRootId, 300)
+          next = await withLoadTimeout(window.picrand.picnestRandom(this.activeRootId, 300), 12000, ac.signal, '加载图片列表')
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(next)) throw new Error('加载随机图片失败：响应异常')
         } else if (this.view === 'trash') {
-          const [tFolders, tCounts, tList] = await Promise.all([
-            api.trashFolders(this.activeRootId),
-            window.picrand.picnestViewCounts(this.activeRootId),
-            window.picrand.picnestTrashList(this.activeRootId),
-          ])
-          if (gen !== this._loadGen) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
-          this.trashFolders = tFolders || []
-          this.counts = tCounts
-          next = tList
+          const bundle = await withLoadTimeout(
+            api.trashBundle(this.activeRootId, ac.signal),
+            12000,
+            ac.signal,
+            '加载回收站',
+          )
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!bundle) throw new Error('加载回收站失败：响应异常')
+          this.trashFolders = bundle.folders || []
+          this.counts = bundle.counts
+          next = bundle.images || []
         } else if (this.view === 'uncategorized') {
           /* 未分类 = 库根层散图（不在任何子文件夹），排序面板可用 */
-          next = await api.imagesByDir(this.activeRootId, '__loose__', 0, 100000, this.sortMode, this.sortAsc)
+          next = await withLoadTimeout(
+            api.imagesByDir(this.activeRootId, '__loose__', 0, 100000, this.sortMode, this.sortAsc, undefined, ac.signal),
+            12000,
+            ac.signal,
+            '加载图片列表',
+          )
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(next)) throw new Error('加载未分类图片失败：响应异常')
         } else if (this.view === 'search') {
-          next = this.searchQuery ? await window.picrand.picnestSearch(this.activeRootId, this.searchQuery, 300) : []
+          next = this.searchQuery
+            ? await withLoadTimeout(window.picrand.picnestSearch(this.activeRootId, this.searchQuery, 300), 12000, ac.signal, '加载图片列表')
+            : []
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(next)) throw new Error('搜索图片失败：响应异常')
         } else {
           /* 全部 = 非手动时锁最新入库；手动排序允许在全部视图换位（新图 0 置前） */
           const inAll = this.view === 'all' && !this.currentDirRel
@@ -1510,22 +1557,39 @@ export const useLibrary = defineStore('library', {
             deltaCached = true
             api.imagesByDir(this.activeRootId, this.currentDirRel, 0, 100000, mode, asc, this.showSubfolderContent, ac.signal)
               .then((fresh) => {
-                if (gen !== this._loadGen) return
-                if (!Array.isArray(fresh) || !fresh.length) return
-                const same = fresh.length === cached.length
-                  && fresh[0]?.id === cached[0]?.id && fresh[fresh.length - 1]?.id === cached[cached.length - 1]?.id
+                if (gen !== this._loadGen || ac.signal.aborted) return
+                if (!Array.isArray(fresh)) return
+                let same = fresh.length === cached.length
+                if (same) {
+                  for (let i = 0; i < fresh.length; i++) {
+                    const a = fresh[i], b = cached[i]
+                    if (
+                      a.id !== b.id ||
+                      a.file_path !== b.file_path ||
+                      a.modify_time !== b.modify_time ||
+                      a.rating !== b.rating ||
+                      a.thumbnail_path !== b.thumbnail_path
+                    ) {
+                      same = false
+                      break
+                    }
+                  }
+                }
                 if (same) return
                 this.images = fresh.map(markRaw)
                 this._lcSet(reqKey, this.images)
               })
               .catch(() => {})
           } else {
-          /* 单次全量，不再“先 60 再补”：那个中间态会让列表条数从 60 跳到 N，
-             网格和滚动条跟着重排一次，观感上就是“跳一下”。
-             我们取全量本来就只要几毫秒（全部视图 88ms），不值得为省那点首屏而换来一次重排。 */
-          const full = await api.imagesByDir(this.activeRootId, this.currentDirRel, 0, 100000, mode, asc, this.showSubfolderContent, ac.signal)
-          if (gen !== this._loadGen) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
-          if (!Array.isArray(full)) return // 被取消
+          /* 单次全量，补齐超时护栏防止端口未就绪或 IPC 积压时主视图永久卡死 */
+          const full = await withLoadTimeout(
+            api.imagesByDir(this.activeRootId, this.currentDirRel, 0, 100000, mode, asc, this.showSubfolderContent, ac.signal),
+            12000,
+            ac.signal,
+            '加载图片列表',
+          )
+          if (gen !== this._loadGen || ac.signal.aborted) { diag(`loadImages stale gen=${gen} cur=${this._loadGen}`); return }
+          if (!Array.isArray(full)) throw new Error('加载图片列表失败：响应异常')
           next = full
           }
           if (!Array.isArray(next) || !next.length) this._lcSet(reqKey, [])
@@ -1565,7 +1629,8 @@ export const useLibrary = defineStore('library', {
         diag(`loadImages ERROR: ${e?.message || e}`)
         if (gen === this._loadGen) {
           this.error = String(e?.message || e)
-          // 失败也要结束「待载入」态，否则骨架会永远停在那里
+          // 失败时绝不能把旧文件夹的图片留在新文件夹标题下面
+          this.images = []
           this.loadedLocKey = reqKey
         }
       } finally {
@@ -2320,7 +2385,10 @@ export const useLibrary = defineStore('library', {
         let doneCount = this.images.length - todo.length
         this.paletteBuild.total = this.images.length
         this.paletteBuild.done = doneCount
-        for (let pos = 0; pos < Math.min(todo.length, 600); pos += 100) {
+        // 开启颜色筛选时完整构建全目录色板；常规后台空闲预热上限 2400 张避免长时间占 IO
+        const colorFilterActive = !!(this.filters.color.on || this.filters.color.gray)
+        const maxPerRun = colorFilterActive ? todo.length : Math.min(todo.length, 2400)
+        for (let pos = 0; pos < maxPerRun; pos += 100) {
           if (myGen !== this._palGen) break
           const batchItems = todo.slice(pos, pos + 100)
           const batchPaths = batchItems.map((x) => x.file_path)
@@ -2332,8 +2400,8 @@ export const useLibrary = defineStore('library', {
           const patch = {}
           for (const item of batchItems) {
             const p = got?.[item.file_path]
-            if (p) patch[item.file_path] = p
-            else if (item.thumbnail_path) patch[item.file_path] = []
+            if (p) patch[item.file_path] = markRaw(p)
+            else if (item.thumbnail_path) patch[item.file_path] = markRaw([])
           }
           if (Object.keys(patch).length) Object.assign(this.palettes, patch)
           doneCount += batchItems.length
@@ -2443,16 +2511,23 @@ export const useLibrary = defineStore('library', {
       try {
         const r = await window.picrand.picnestRenameImage(oldPath, newName)
         if (!r?.ok) return r
-        const img = this.images.find((i) => i.file_path === oldPath)
-        if (img) {
-          img.file_path = r.file_path
-          img.file_name = r.file_path.split('\\').pop().split('/').pop()
+        const idx = this.images.findIndex((i) => i.file_path === oldPath)
+        if (idx >= 0) {
+          const oldImg = this.images[idx]
+          const updated = markRaw({
+            ...oldImg,
+            file_path: r.file_path,
+            file_name: r.file_path.split('\\').pop().split('/').pop(),
+            thumbnail_path: r.thumbnail_path || oldImg.thumbnail_path,
+          })
+          this.images.splice(idx, 1, updated)
         }
         if (this.selectedPath === oldPath) this.selectedPath = r.file_path
         this.selectedPaths = this.selectedPaths.map((p) => (p === oldPath ? r.file_path : p))
         if (this.selectionAnchor === oldPath) this.selectionAnchor = r.file_path
         if (this.lightbox.path === oldPath) this.lightbox.path = r.file_path
-        this.fillAllThumbsInBackground() // 新路径无缩略图，补
+        try { this._listCache?.clear() } catch {}
+        this.fillAllThumbsInBackground()
         this.scheduleRootMetaSave()
         return r
       } catch (e) { return { ok: false, error: String(e?.message || e) } }
@@ -3662,11 +3737,18 @@ export const useLibrary = defineStore('library', {
       const i = list.indexOf(this.lightbox.path)
       if (i < 0) return
       const n = (i + dir + list.length) % list.length
-      this.lightbox.path = list[n]
-      this.selectedPath = this.lightbox.path
-      this.selectedPaths = [this.lightbox.path]
-      this.selectionAnchor = this.lightbox.path
-      this.markOpened(this.lightbox.path)
+      const nextPath = list[n]
+      this.lightbox.path = nextPath
+      this.selectedPath = nextPath
+      this.selectedPaths = [nextPath]
+      this.selectionAnchor = nextPath
+      // 连按方向键翻图时防抖写入 last_opened_at，避免每秒轰出 30 次 SQLite 写事务
+      clearTimeout(this._navOpenTimer)
+      this._navOpenTimer = setTimeout(() => {
+        if (this.lightbox.open && this.lightbox.path === nextPath) {
+          this.markOpened(nextPath)
+        }
+      }, 90)
     },
     openContextMenu(e, image) {
       this.contextMenu = { open: true, x: e.clientX, y: e.clientY, image }
@@ -3691,8 +3773,10 @@ export const useLibrary = defineStore('library', {
     },
     async rate(path, rating) {
       try { await window.picrand.setImageRating(path, rating) } catch { /* 静默 */ }
-      const img = this.images.find((i) => i.file_path === path)
-      if (img) img.rating = rating
+      const idx = this.images.findIndex((i) => i.file_path === path)
+      if (idx >= 0) {
+        this.images.splice(idx, 1, markRaw({ ...this.images[idx], rating }))
+      }
       this.scheduleRootMetaSave()
     },
     async del(path) {

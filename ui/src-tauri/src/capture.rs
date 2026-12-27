@@ -808,7 +808,7 @@ mod win32 {
         fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         fn GetMessageW(lp_msg: *mut WinMsg, hwnd: isize, w_msg_min: u32, w_msg_max: u32) -> i32;
         fn PeekMessageW(
-            lp_msg: *mut WinMsg,
+            lp_msg: *mut c_void,
             hwnd: isize,
             w_msg_min: u32,
             w_msg_max: u32,
@@ -1495,7 +1495,7 @@ mod win32 {
         std::thread::spawn(move || unsafe {
             // 强制提前创建线程消息队列，确保后续 PostThreadMessageW 不会因队列未就绪丢失
             let mut msg = WinMsg::default();
-            PeekMessageW(&mut msg, 0, 0, 0, 0);
+            PeekMessageW(&mut msg as *mut WinMsg as *mut c_void, 0, 0, 0, 0);
             HOTKEY_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
 
             let (mut cur_mods, mut cur_vk, mut cur_canonical) = load_saved_hotkey();
@@ -2514,6 +2514,128 @@ pub async fn capture_commit(
     match res {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": format!("截图后台处理失败: {}", e) }),
+    }
+}
+
+#[tauri::command]
+pub async fn pin_from_file(
+    app: AppHandle,
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let db_path = state.db_path.clone();
+    let app_c = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || -> Value {
+        let scoped = match crate::commands::library_scoped_path(&db_path, &file_path) {
+            Ok(p) => p,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
+        if !scoped.is_file() {
+            return json!({ "ok": false, "error": "图片文件不存在" });
+        }
+        let ext = scoped
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let decoded = if ext == "psd" || ext == "psb" {
+            crate::commands::extract_psd_image(&scoped)
+        } else if ext == "clip" {
+            crate::commands::extract_clip_image(&scoped)
+        } else {
+            image::open(&scoped).ok()
+        };
+        let Some(mut img) = decoded else {
+            return json!({ "ok": false, "error": "暂不支持置顶贴图此文件格式" });
+        };
+        // 内部纹理封顶 1600px（放大切细节清晰），初始窗口封顶 640px（桌面参考舒适大小）
+        if img.width() > 1600 || img.height() > 1600 {
+            img = img.resize(1600, 1600, image::imageops::FilterType::Triangle);
+        }
+        let rgba = img.to_rgba8();
+        let cw = rgba.width().max(1);
+        let ch = rgba.height().max(1);
+        let png = match encode_png_bytes(cw, ch, rgba.as_raw()) {
+            Ok(b) => b,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
+        let mut bgra = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+        for px in rgba.as_raw().chunks_exact(4) {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(px[3]);
+        }
+
+        let pin_id = PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (work_x, work_y, work_w, work_h, sf) = app_c
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let wa = m.work_area();
+                (
+                    wa.position.x,
+                    wa.position.y,
+                    wa.size.width as i32,
+                    wa.size.height as i32,
+                    m.scale_factor().max(1.0),
+                )
+            })
+            .unwrap_or((0, 0, 1920, 1080, 1.0));
+        let max_side = ((work_w.min(work_h) as f64) * 0.56).clamp(320.0, 680.0);
+        let longest = cw.max(ch) as f64;
+        let init_scale = if longest > max_side { max_side / longest } else { 1.0 };
+        let init_w = ((cw as f64 * init_scale).round() as u32).clamp(120, work_w.max(200) as u32);
+        let init_h = ((ch as f64 * init_scale).round() as u32).clamp(120, work_h.max(200) as u32);
+        let cascade = ((pin_id % 6) as i32) * 28;
+        let screen_x = work_x + ((work_w - init_w as i32) / 2).max(24) + cascade;
+        let screen_y = work_y + ((work_h - init_h as i32) / 2).max(24) + cascade;
+
+        let item = PinItem {
+            id: pin_id,
+            hwnd: 0,
+            width: cw,
+            height: ch,
+            png,
+            bgra,
+            scale_factor: sf,
+            cur_sf: sf,
+            opacity: 1.0,
+            screen_x,
+            screen_y,
+            cur_w: init_w as i32,
+            cur_h: init_h as i32,
+            click_through: false,
+            flip_x: false,
+            grayscale: false,
+            drag_anchor: None,
+            drag_tracks_lbutton: false,
+            drag_is_pen: false,
+            drag_group_lead: None,
+            drag_last_cursor: None,
+            drag_started_at: None,
+            drag_cursor_ever_moved: false,
+            drag_used_delta_fallback: false,
+        };
+        if let Ok(mut guard) = pin_lock().lock() {
+            guard.insert(pin_id, item);
+        }
+        if let Err(e) = spawn_pin_window(&app_c, pin_id, init_w, init_h, screen_x, screen_y, sf) {
+            remove_pin(pin_id);
+            return json!({ "ok": false, "error": e });
+        }
+        let _ = app_c.emit(
+            "picnest:capture-done",
+            json!({ "action": "pin", "pinId": pin_id, "width": init_w, "height": init_h }),
+        );
+        json!({ "ok": true, "pinId": pin_id, "width": init_w, "height": init_h })
+    })
+    .await;
+
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
     }
 }
 

@@ -84,6 +84,7 @@ pub fn collect_single_dir_files(dir_path: &Path) -> Result<Vec<(String, i64, i64
     Ok(files)
 }
 
+#[allow(dead_code)]
 pub fn scan_and_sync_folder(conn: &mut Connection, folder_id: i64, root_path: &Path) -> Result<usize, String> {
     let files = collect_folder_files(root_path);
     let root_str = root_path.to_string_lossy().to_string();

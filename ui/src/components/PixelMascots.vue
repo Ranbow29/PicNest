@@ -1,6 +1,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLibrary } from '../stores/library'
+import { appActive } from '../lib/appActivity'
 
 /* ==========================================================================
    像素双宠伴侣栖息台：小紫猫 (Cat) & 小克 (Clawd)
@@ -200,6 +201,7 @@ function triggerCelebrate(particleKind = 'heart') {
   spawnParticle(particleKind, st.cat.x + 11, GROUND_G * PX - 26)
   spawnParticle(particleKind, st.clawd.x + 11, GROUND_G * PX - 26)
   draw()
+  if (appActive.value && !timer) startLoop()
 }
 
 function enterQuietRest() {
@@ -208,7 +210,9 @@ function enterQuietRest() {
   st.cat.moodUntil = Date.now() + 30000
   st.clawd.mood = 'sleep'
   st.clawd.moodUntil = Date.now() + 30000
+  st.particles.length = 0
   draw()
+  stopLoop()
 }
 
 function pickWander(pet, other) {
@@ -295,6 +299,18 @@ function update() {
     p.y -= 1.1
     p.life -= 1
     if (p.life <= 0) st.particles.splice(i, 1)
+  }
+
+  // 深度闲置休眠：超过 24 秒无交互且双宠均已卷成面包/闭眼，停表归零 CPU（下次点击/切图/评分即醒）
+  if (
+    now - lastInteractAt > 24000 &&
+    !stacked &&
+    st.cat.mood === 'loaf' &&
+    st.clawd.mood === 'sleep' &&
+    st.particles.length === 0
+  ) {
+    draw()
+    stopLoop()
   }
 }
 
@@ -479,7 +495,7 @@ function syncSize() {
 
 function startLoop() {
   stopLoop()
-  if (reduced || document.visibilityState === 'hidden') return
+  if (reduced || !appActive.value) return
   timer = setInterval(() => {
     update()
     draw()
@@ -490,9 +506,11 @@ function stopLoop() {
   if (timer) { clearInterval(timer); timer = 0 }
 }
 
-function onVisibility() {
-  if (document.visibilityState === 'hidden') stopLoop()
-  else { draw(); startLoop() }
+function wakeUp() {
+  lastInteractAt = Date.now()
+  if (st.cat.mood === 'loaf') st.cat.mood = 'idle'
+  if (st.clawd.mood === 'sleep') st.clawd.mood = 'idle'
+  if (appActive.value && !timer) startLoop()
 }
 
 /* 交互：单击戳戳（连点小紫猫 3 次解锁极光披风），双击触发叠罗汉，右键切换极光披风 */
@@ -502,6 +520,7 @@ function onStageClick(e) {
   const cx = e.clientX - r.left
   const now = Date.now()
   lastInteractAt = now
+  if (appActive.value && !timer) startLoop()
 
   // 若处于叠罗汉状态，点一下欢快跳下
   if (now < st.stackUntil) {
@@ -559,6 +578,7 @@ function onStageDblClick() {
   st.cat.x = st.clawd.x
   spawnParticle('heart', st.clawd.x + 11, GROUND_G * PX - 30)
   draw()
+  if (appActive.value && !timer) startLoop()
 }
 
 function toggleAurora() {
@@ -566,6 +586,7 @@ function toggleAurora() {
   st.aurora = !st.aurora
   spawnParticle(st.aurora ? 'star' : 'heart', st.cat.x + 11, GROUND_G * PX - 26)
   draw()
+  if (appActive.value && !timer) startLoop()
 }
 
 /* 图库真实交互联动：5 星评分 / 导入新图欢呼 / 灯箱安静陪伴 */
@@ -591,8 +612,23 @@ watch(
   () => lib.lightbox?.open,
   (open) => {
     if (open) enterQuietRest()
+    else wakeUp()
   },
 )
+
+watch(
+  () => [lib.view, lib.currentDirRel],
+  () => { wakeUp() },
+)
+
+watch(appActive, (active) => {
+  if (!active) {
+    stopLoop()
+  } else {
+    draw()
+    if (Date.now() - lastInteractAt <= 24000) startLoop()
+  }
+})
 
 onMounted(() => {
   reduced = !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
@@ -601,14 +637,12 @@ onMounted(() => {
     ro = new ResizeObserver(syncSize)
     ro.observe(wrapEl.value)
   }
-  document.addEventListener('visibilitychange', onVisibility)
   startLoop()
 })
 
 onBeforeUnmount(() => {
   stopLoop()
   ro?.disconnect()
-  document.removeEventListener('visibilitychange', onVisibility)
 })
 </script>
 
