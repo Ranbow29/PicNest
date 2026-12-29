@@ -226,6 +226,9 @@ export const useLibrary = defineStore('library', {
     dropHint: { active: false, zone: '', label: '', x: 0, y: 0, key: null }, // 外部拖入落点提示（分区高亮 + 跟随光标）
     viewer: { scale: 1, tx: 0, ty: 0, rot: 0, flopX: false, showInspector: false, /* 初始收起：让用户先看图，详情随点随开 */ cropMode: false, fitNonce: 0 },
     filterBarOpen: false,
+    titlebarPopupOpen: false,    // 顶栏弹板（布局/主题/设置/筛选）打开态，用于让原生 D3D11 舞台自动让位
+    updateDialogOpen: false,     // 自动更新弹窗打开态
+    panelResizing: false,        // 侧栏/详情面板拖宽进行态
     pluginsOpen: false,          // 插件库面板
     helpOpen: false,             // 帮助 / 使用说明
     visualSearch: {
@@ -2668,18 +2671,18 @@ export const useLibrary = defineStore('library', {
       } catch (e) { return { ok: false, error: String(e?.message || e) } }
     },
 
-    setSidebarWidth(w) {
+    setSidebarWidth(w, persist = true) {
       this.sidebarWidth = Math.min(560, Math.max(200, w))
-      localStorage.setItem('picnest.sidebarWidth', String(this.sidebarWidth))
+      if (persist) localStorage.setItem('picnest.sidebarWidth', String(this.sidebarWidth))
     },
-    setInspectorWidth(w) {
+    setInspectorWidth(w, persist = true) {
       this.inspectorWidth = Math.min(480, Math.max(240, w))
-      localStorage.setItem('picnest.inspectorWidth', String(this.inspectorWidth))
+      if (persist) localStorage.setItem('picnest.inspectorWidth', String(this.inspectorWidth))
     },
     /* 详情高度：0 = 自适应满高；>0 = 固定高度（右下角为支点，顶边上移/下移） */
-    setInspectorHeight(h) {
+    setInspectorHeight(h, persist = true) {
       this.inspectorHeight = h > 0 ? Math.min(2000, Math.max(220, Math.round(h))) : 0
-      localStorage.setItem('picnest.inspectorHeight', String(this.inspectorHeight))
+      if (persist) localStorage.setItem('picnest.inspectorHeight', String(this.inspectorHeight))
     },
 
     setSort(mode, asc) {

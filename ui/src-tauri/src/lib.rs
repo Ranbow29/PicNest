@@ -7,6 +7,7 @@ mod dup_finder;
 mod fs_ops;
 mod importer;
 mod media_server;
+mod native_viewer;
 mod operation_journal;
 mod runtime_ops;
 mod scanner;
@@ -131,6 +132,7 @@ fn show_main(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        native_viewer::set_owner_hidden(app, false);
     }
 }
 
@@ -334,7 +336,11 @@ pub fn run() {
             capture::pin_get_through_hotkey,
             capture::pin_set_through_hotkey,
             capture::pin_action,
-            capture::pin_close_all
+            capture::pin_close_all,
+            native_viewer::native_viewer_sync,
+            native_viewer::native_viewer_set_image,
+            native_viewer::native_viewer_hide,
+            native_viewer::native_viewer_stats
         ])
         .setup(move |app| {
             if cfg!(debug_assertions) {
@@ -465,10 +471,21 @@ pub fn run() {
                 match event {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        native_viewer::set_owner_hidden(win_for_close.app_handle(), true);
                         let _ = win_for_close.hide();
+                    }
+                    tauri::WindowEvent::Moved(_) => {
+                        native_viewer::sync_owner_pos_direct();
+                    }
+                    tauri::WindowEvent::Resized(size) => {
+                        native_viewer::on_owner_resized_direct(size.width, size.height);
+                    }
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        native_viewer::sync_owner_pos_direct();
                     }
                     tauri::WindowEvent::Focused(true) => {
                         apply_win32_window_icons(&win_for_close);
+                        native_viewer::sync_owner_pos_direct();
                     }
                     _ => {}
                 }

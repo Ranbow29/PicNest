@@ -278,8 +278,8 @@ const chipStyle = computed(() => {
   >
     <SideBar />
     <ResizeHandle v-if="!lib.sidebarCollapsed" store="sidebar" />
-    <section class="main-panel" :class="{ 'sb-collapsed': lib.sidebarCollapsed }">
-      <ObsidianHorizon v-if="themeResolved.startsWith('obsidian-')" />
+    <section class="main-panel" :class="{ 'sb-collapsed': lib.sidebarCollapsed, 'lb-open': lib.lightbox.open }">
+      <ObsidianHorizon v-if="themeResolved.startsWith('obsidian-') && !lib.lightbox.open" />
       <TitleBar />
       <div class="main-inner">
         <!-- 浏览模式：网格 + 详情浮岛（灯箱时保留布局只隐身，滚动位置不丢，与简报退出一致） -->
@@ -366,6 +366,9 @@ const chipStyle = computed(() => {
   opacity: var(--paper-opacity, 0.16);
   mix-blend-mode: var(--paper-blend, multiply);
   transition: opacity 0.28s ease;
+}
+.main-panel.lb-open::before {
+  display: none;
 }
 .main-inner { flex: 1; display: flex; min-height: 0; position: relative; } /* 不设 z-index，让详情窗(24)正常压在顶栏玻璃(20)之上 */
 .browse { flex: 1; display: flex; min-height: 0; position: relative; --insp-reserve: 0px; }

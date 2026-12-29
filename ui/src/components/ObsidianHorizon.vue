@@ -324,13 +324,14 @@ function flushPointer() {
 }
 
 function onPointerMove(e) {
-  if (!appActive.value) return
+  if (!appActive.value || lib.lightbox.open || lib.brief.open) return
   ptEvent = e
   if (!ptRaf) ptRaf = requestAnimationFrame(flushPointer)
 }
 
-watch(appActive, (active) => {
-  if (!active) {
+watch(() => [appActive.value, lib.lightbox.open, lib.brief.open], ([active, lbOpen, briefOpen]) => {
+  const paused = !active || lbOpen || briefOpen
+  if (paused) {
     stopLoop()
     if (ptRaf) { cancelAnimationFrame(ptRaf); ptRaf = 0 }
     ptEvent = null

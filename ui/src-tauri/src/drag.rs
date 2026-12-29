@@ -58,11 +58,12 @@ pub fn drag_begin(
     {
         let app_c = app.clone();
         let win_c = window.clone();
+        let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
         let active_c = active.clone();
         let escalated_c = escalated.clone();
         let web_ended_c = web_ended.clone();
         std::thread::spawn(move || {
-            monitor_and_escalate(id, app_c, win_c, valid_files, active_c, escalated_c, web_ended_c);
+            monitor_and_escalate(id, app_c, win_c, hwnd, valid_files, active_c, escalated_c, web_ended_c);
         });
     }
     #[cfg(not(windows))]
@@ -198,6 +199,15 @@ mod win32_drag {
         y: i32,
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     // Win64 INPUT 结构体精确内存布局（40 字节，匹配 winuser.h）
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -287,6 +297,7 @@ mod win32_drag {
         fn GetAsyncKeyState(v_key: i32) -> i16;
         fn GetKeyState(v_key: i32) -> i16;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn ReleaseCapture() -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
@@ -999,6 +1010,7 @@ mod win32_drag {
         id: u64,
         app: AppHandle,
         window: WebviewWindow,
+        hwnd: isize,
         files: Vec<String>,
         active: Arc<AtomicBool>,
         escalated: Arc<AtomicBool>,
@@ -1036,13 +1048,21 @@ mod win32_drag {
                 GetCursorPos(&mut pt);
             }
 
-            let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
-                continue;
+            // 直接读 Win32 GetWindowRect，彻底避免在 WH_MOUSE_LL 钩子线程里调用 Tauri outer_position/outer_size
+            // 触发跨线程同步等待主 UI 线程，从而阻塞系统级鼠标消息分发。
+            let (wx, wy, ww, wh) = if hwnd != 0 {
+                let mut rc = Rect::default();
+                if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                    (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+                } else {
+                    continue;
+                }
+            } else {
+                let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+                    continue;
+                };
+                (pos.x, pos.y, size.width as i32, size.height as i32)
             };
-            let wx = pos.x;
-            let wy = pos.y;
-            let ww = size.width as i32;
-            let wh = size.height as i32;
 
             let outside = pt.x < wx || pt.x >= wx + ww || pt.y < wy || pt.y >= wy + wh;
             let wheel_delta = DRAG_WHEEL_DELTA.swap(0, AtomOrd::Relaxed);

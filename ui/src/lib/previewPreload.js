@@ -1,8 +1,7 @@
-// 邻图预解码滑窗池：看图静止 110ms 后静默预热相邻图片（N+1 / N-1 / N+2）的 2048px 预览路径、
-// Chromium 异步解码（img.decode()）与离线预模糊氛围底，严格封顶 5 张控制显存。
+// 邻图预解码滑窗池：看图静止 110ms 后静默预热相邻图片（N+1 / N-1 / N+2）的 2048px 预览路径与
+// Chromium 异步解码（CORS-clean，可直接零拷贝上传 WebGL2 纹理），严格封顶 5 张控制显存。
 import { api, fileUrl } from '../api'
 import { isVideoPath, isTextPath, extOf } from './fileKinds'
-import { renderAmbientBlur } from './ambientBlur'
 
 export const PATH_CACHE_LIMIT = 128
 export const DECODED_POOL_LIMIT = 5
@@ -116,6 +115,7 @@ export function decodeIntoPool(url, sourceFilePath = '') {
   }
 
   const im = new Image()
+  if (/^https?:\/\//i.test(url)) im.crossOrigin = 'anonymous'
   im.decoding = 'async'
   im.__pooled = true
   im.__decoded = false
@@ -198,11 +198,6 @@ export function scheduleNeighborPrefetch(orderList, currentPath, lookupMeta, opt
       try {
         const meta = typeof lookupMeta === 'function' ? lookupMeta(p) : null
         const mtime = meta?.modify_time || 0
-
-        if (opts.ambient !== false && meta?.thumbnail_path && meta.thumbnail_path !== 'SKIP') {
-          const thumbUrl = fileUrl(meta.thumbnail_path) + '?v=' + mtime
-          renderAmbientBlur(thumbUrl, { size: 96, blur: 14 }).catch(() => {})
-        }
 
         let previewDiskPath = getCachedPreviewPath(p, mtime)
         if (!previewDiskPath) {

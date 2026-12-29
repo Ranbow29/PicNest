@@ -245,3 +245,16 @@ body::before {
 :root[data-app-active="0"] *::after {
   animation-play-state: paused !important;
 }
+
+/* 灯箱平移期间暂停上方详情面板的高斯模糊重算，避免大范围 backdrop-filter 拖慢高刷合成 */
+:root[data-panning="1"] .inspector {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--panel-insp-top) !important;
+}
+
+/* 拖宽侧边栏/详情面板期间禁用宽度过渡动画，彻底消除 340ms 橡皮筋追尾感 */
+:root[data-resizing="1"] .sidebar,
+:root[data-resizing="1"] .main-panel {
+  transition: none !important;
+}

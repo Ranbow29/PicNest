@@ -31,6 +31,8 @@ function start(kind, e) {
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
+  document.documentElement.dataset.resizing = '1'
+  lib.panelResizing = true
   document.body.style.cursor = kind === 'both' ? 'nwse-resize' : kind === 'y' ? 'ns-resize' : 'col-resize'
   document.body.style.userSelect = 'none'
 }
@@ -39,14 +41,15 @@ function onMove(e) {
   if (drag.pointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== drag.pointerId) return
   const dx = e.clientX - drag.x0
   const dy = e.clientY - drag.y0
-  if (drag.kind !== 'y') lib.setInspectorWidth(drag.w0 - dx) // 左缘向左拖 = 加宽
+  if (drag.kind !== 'y') lib.setInspectorWidth(drag.w0 - dx, false) // 左缘向左拖 = 加宽
   if (drag.kind !== 'x') {
     const h = Math.min(drag.maxH, drag.h0 - dy) // 顶边向上拖 = 增高
-    lib.setInspectorHeight(h >= drag.maxH - 2 ? 0 : h) // 拖到满高就回到自适应
+    lib.setInspectorHeight(h >= drag.maxH - 2 ? 0 : h, false) // 拖到满高就回到自适应
   }
 }
 function onUp(e) {
   if (e && drag && drag.pointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== drag.pointerId) return
+  const endedKind = drag?.kind || ''
   if (drag) {
     try {
       if (drag.captureEl && drag.pointerId >= 0 && drag.captureEl.hasPointerCapture?.(drag.pointerId)) {
@@ -58,6 +61,12 @@ function onUp(e) {
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
+  delete document.documentElement.dataset.resizing
+  lib.panelResizing = false
+  if (endedKind) {
+    if (endedKind !== 'y') lib.setInspectorWidth(lib.inspectorWidth, true)
+    if (endedKind !== 'x') lib.setInspectorHeight(lib.inspectorHeight, true)
+  }
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
 }

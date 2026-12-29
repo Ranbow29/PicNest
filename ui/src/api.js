@@ -596,6 +596,15 @@ if (typeof window !== 'undefined' && isTauri()) {
     picnestPinSetThroughHotkey: async (hotkey) => await safeInvoke('pin_set_through_hotkey', { hotkey }),
     picnestPinReleaseAllThrough: async () => await safeInvoke('pin_release_all_through'),
     picnestPinCloseAll: async () => await safeInvoke('pin_close_all'),
+    nativeViewerSync: async (payload) => await safeInvoke('native_viewer_sync', { payload }),
+    nativeViewerSetImage: async (payload) => await safeInvoke('native_viewer_set_image', { payload }),
+    nativeViewerHide: async (releaseTextures = false) => await safeInvoke('native_viewer_hide', { releaseTextures: !!releaseTextures }),
+    nativeViewerStats: async () => await safeInvoke('native_viewer_stats'),
+    onNativeViewerSync: (cb) => subscribe('picnest:native-viewer-sync', cb),
+    onNativeViewerDockHover: (cb) => subscribe('picnest:native-viewer-dock-hover', cb),
+    onNativeViewerDblClick: (cb) => subscribe('picnest:native-viewer-dblclick', cb),
+    onNativeViewerContextMenu: (cb) => subscribe('picnest:native-viewer-contextmenu', cb),
+    onNativeViewerState: (cb) => subscribe('picnest:native-viewer-state', cb),
   }, {
     get(target, prop) {
       if (prop in target) return target[prop]
@@ -1012,6 +1021,16 @@ export const api = {
   quitAndInstall: (opts) => invoke('picnestQuitAndInstall', opts),
   onUpdateProgress: (cb) => p().onPicnestUpdateProgress?.(cb),
   onUpdateStatus: (cb) => p().onPicnestUpdateStatus?.(cb),
+  // 原生 Direct3D 11 低延迟灯箱通道
+  nativeViewerSync: (payload) => isTauri() ? tauriInvoke('native_viewer_sync', { payload }).catch(() => null) : null,
+  nativeViewerSetImage: (payload) => isTauri() ? tauriInvoke('native_viewer_set_image', { payload }).catch(() => null) : null,
+  nativeViewerHide: (releaseTextures = false) => isTauri() ? tauriInvoke('native_viewer_hide', { releaseTextures: !!releaseTextures }).catch(() => null) : null,
+  nativeViewerStats: () => isTauri() ? tauriInvoke('native_viewer_stats').catch(() => null) : null,
+  onNativeViewerSync: (cb) => p().onNativeViewerSync?.(cb) || (() => {}),
+  onNativeViewerDockHover: (cb) => p().onNativeViewerDockHover?.(cb) || (() => {}),
+  onNativeViewerDblClick: (cb) => p().onNativeViewerDblClick?.(cb) || (() => {}),
+  onNativeViewerContextMenu: (cb) => p().onNativeViewerContextMenu?.(cb) || (() => {}),
+  onNativeViewerState: (cb) => p().onNativeViewerState?.(cb) || (() => {}),
 }
 
 // 本地文件（缩略图/原图/视频）→ 可用的 HTTP 并发流 src（绕过 WebView2 asset.localhost 单线程回调阻塞）

@@ -192,10 +192,14 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { api } from '../api.js'
+import { useLibrary } from '../stores/library'
 
+const lib = useLibrary()
 const visible = ref(false)
+watch(visible, (v) => { lib.updateDialogOpen = !!v }, { immediate: true })
+onUnmounted(() => { lib.updateDialogOpen = false })
 // mode: 'checking' | 'latest' | 'error' | 'available'
 const mode = ref('available')
 const currentVer = ref('0.1.0')

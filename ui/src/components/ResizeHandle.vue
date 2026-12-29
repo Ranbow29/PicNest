@@ -21,6 +21,8 @@ function onDown(e) {
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
+  document.documentElement.dataset.resizing = '1'
+  lib.panelResizing = true
   document.body.style.cursor = 'col-resize'
   document.body.style.userSelect = 'none'
 }
@@ -28,10 +30,11 @@ function onMove(e) {
   if (activePointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) return
   const delta = e.clientX - startX
   const w = props.invert ? startW - delta : startW + delta
-  ;(props.store === 'sidebar' ? lib.setSidebarWidth : lib.setInspectorWidth)(w)
+  ;(props.store === 'sidebar' ? lib.setSidebarWidth : lib.setInspectorWidth)(w, false)
 }
 function onUp(e) {
   if (e && activePointerId >= 0 && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) return
+  const wasActive = document.documentElement.dataset.resizing === '1'
   try {
     if (captureEl && activePointerId >= 0 && captureEl.hasPointerCapture?.(activePointerId)) {
       captureEl.releasePointerCapture(activePointerId)
@@ -42,6 +45,12 @@ function onUp(e) {
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
+  delete document.documentElement.dataset.resizing
+  lib.panelResizing = false
+  if (wasActive) {
+    if (props.store === 'sidebar') lib.setSidebarWidth(lib.sidebarWidth, true)
+    else lib.setInspectorWidth(lib.inspectorWidth, true)
+  }
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
 }

@@ -76,6 +76,9 @@ const lightboxKind = computed(() => {
 })
 const panelOpen = ref(false)
 const settingsOpen = ref(false)
+watch([panelOpen, themeOpen, settingsOpen, () => lib.filterBarOpen], ([a, b, c, d]) => {
+  lib.titlebarPopupOpen = !!(a || b || c || d)
+}, { immediate: true })
 const collectToken = ref('')
 const copyTokenText = ref('复制密钥')
 const captureHotkey = ref('Alt+Q')
@@ -212,6 +215,7 @@ onMounted(() => {
   themeMountT = setTimeout(playTheme, 80) // 与 AnimIcon 同拍：挂载即晃一次
 })
 onBeforeUnmount(() => {
+  lib.titlebarPopupOpen = false
   document.removeEventListener('click', closePanel)
   window.removeEventListener('keydown', onKey)
   clearTimeout(themeMountT)
@@ -533,9 +537,9 @@ async function onKey(e) {
   background: linear-gradient(180deg, var(--glass-weak), transparent);
   pointer-events: none;
 }
-/* 大图模式：顶栏底完全透明（玻璃与拖尾都关掉），只留悬浮控件 */
+/* 大图模式：顶栏保持与舞台完全一致的纯色底（关玻璃模糊与拖尾），按钮清晰可读且与原生 D3D11 舞台无缝衔接 */
 .titlebar.lb-clear .glass {
-  background: transparent;
+  background: var(--panel-strong);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }

@@ -3,7 +3,6 @@ import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useLibrary } from '../stores/library'
 import { fileUrl, api } from '../api'
 import { isTextPath, isVideoPath, extOf } from '../lib/fileKinds'
-import { renderAmbientBlur } from '../lib/ambientBlur'
 import { appActive } from '../lib/appActivity'
 import {
   isPreviewableImage,
@@ -28,6 +27,7 @@ const imgEl = ref(null)
    不触发 Vue 响应式、不排队双层 rAF；仅在静止防抖后或松手时同步回 Pinia store。 */
 const live = { tx: lib.viewer.tx || 0, ty: lib.viewer.ty || 0, scale: lib.viewer.scale || 1 }
 const stageRect = { left: 0, top: 0, width: 0, height: 0 }
+const stageGeomTick = ref(0)
 let stageRO = null
 let storeSyncTimer = 0
 let resizeRaf = 0
@@ -40,21 +40,28 @@ function updateStageRect() {
   stageRect.top = r.top
   stageRect.width = r.width
   stageRect.height = r.height
+  stageGeomTick.value++
 }
 function ensureStageRect() {
   if (!stageRect.width || !stageRect.height) updateStageRect()
   return stageRect
 }
 
-/* 灯箱平移：同步直写变换，彻底消除事件→rAF→Canvas 二次 rAF 延迟；仅裁剪模式用单帧 rAF 写 store 以便裁剪框跟随 */
-const pan = { active: false, pointerId: null, startX: 0, startY: 0, baseTx: 0, baseTy: 0, curTx: 0, curTy: 0, cropRaf: 0 }
+/* 灯箱平移：pointerrawupdate + pointermove 同步直推 WebGL2 低延迟通道，彻底消除 VSync 憋帧与 2D 重绘延迟；仅裁剪模式用单帧 rAF 写 store */
+const HAS_RAW_POINTER = typeof window !== 'undefined' && 'onpointerrawupdate' in window
+const pan = {
+  active: false, pointerId: null,
+  startX: 0, startY: 0, baseTx: 0, baseTy: 0,
+  curTx: 0, curTy: 0, lastClientX: NaN, lastClientY: NaN,
+  cropRaf: 0,
+}
 function stageTransform(tx, ty, scale = live.scale) {
   return `translate3d(${tx}px, ${ty}px, 0) scale(${scale}) rotate(${lib.viewer.rot}deg)`
     + (lib.viewer.flopX ? ' scaleX(-1)' : '')
 }
-function syncTransformNow(tx, ty, scale = live.scale) {
+function syncTransformNow(tx, ty, scale = live.scale, raw = false) {
   if (canvasMode.value && canvasStage.value?.drawAt) {
-    canvasStage.value.drawAt(tx, ty, scale)
+    canvasStage.value.drawAt(tx, ty, scale, raw ? { raw: true } : undefined)
     return
   }
   if (kind.value === 'video') {
@@ -65,10 +72,10 @@ function syncTransformNow(tx, ty, scale = live.scale) {
   const el = imgEl.value
   if (el) el.style.transform = stageTransform(tx, ty, scale)
 }
-function applyPan(tx, ty) {
+function applyPan(tx, ty, raw = false) {
   live.tx = tx
   live.ty = ty
-  syncTransformNow(tx, ty, live.scale)
+  syncTransformNow(tx, ty, live.scale, raw)
 }
 function syncVideoTransform() {
   const v = videoEl.value
@@ -92,6 +99,7 @@ function commitPan() {
   if (pan.cropRaf) { cancelAnimationFrame(pan.cropRaf); pan.cropRaf = 0 }
   pan.active = false
   stageEl.value?.classList.remove('is-panning')
+  delete document.documentElement.dataset.panning
   if (pan.pointerId != null) {
     try {
       if (stageEl.value?.hasPointerCapture?.(pan.pointerId)) {
@@ -101,11 +109,13 @@ function commitPan() {
     pan.pointerId = null
   }
   canvasStage.value?.setInteractive?.(false)
+  if (HAS_RAW_POINTER) window.removeEventListener('pointerrawupdate', onRawMove)
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
   live.tx = pan.curTx
   live.ty = pan.curTy
+  syncTransformNow(live.tx, live.ty, live.scale, false)
   commitLiveToStore()
 }
 
@@ -117,16 +127,18 @@ const kind = computed(() => {
 })
 watch(() => [lib.viewer.tx, lib.viewer.ty, lib.viewer.scale, kind.value], ([tx, ty, sc]) => {
   if (pan.active) return
-  if (
+  const changed = (
     Math.abs((tx ?? 0) - live.tx) > 1e-3
     || Math.abs((ty ?? 0) - live.ty) > 1e-3
     || Math.abs((sc ?? 1) - live.scale) > 1e-6
-  ) {
+  )
+  if (changed) {
     live.tx = tx ?? 0
     live.ty = ty ?? 0
     live.scale = sc ?? 1
   }
   syncTransformNow(live.tx, live.ty, live.scale)
+  if (changed) pushNativeSync(true)
 })
 const videoCompatPath = ref('')
 let compatReqPath = ''
@@ -152,48 +164,32 @@ const url = computed(() => {
 })
 const fileName = computed(() => String(lib.lightbox.path || '').split(/[\\/]/).pop())
 const hasTransform = computed(() => lib.viewer.rot % 360 !== 0 || lib.viewer.flopX)
-/* 氛围底：用当前图的小缩略图做超大模糊铺底（只取 400px 缩略图，GPU 成本可忽略），切图时交叉淡化 */
-const ambientUrl = computed(() => {
-  const img = meta.value
-  if (!img || kind.value !== 'image') return ''
-  if (img.thumbnail_path && img.thumbnail_path !== 'SKIP') return fileUrl(img.thumbnail_path) + '?v=' + (img.modify_time || 0)
-  return url.value
-})
-const ambientBlurredUrl = ref('')
-let ambientNonce = 0
-let ambientTimer = 0
-watch(ambientUrl, (u) => {
-  const nonce = ++ambientNonce
-  clearTimeout(ambientTimer)
-  if (!u) {
-    ambientBlurredUrl.value = ''
-    return
-  }
-  ambientTimer = setTimeout(async () => {
-    const baked = await renderAmbientBlur(u, { size: 96, blur: 14 })
-    if (nonce === ambientNonce) ambientBlurredUrl.value = baked || u
-  }, 65)
-}, { immediate: true })
 /* 底部工具条仅在鼠标移到底部按钮区域时才缓慢浮现，其余时刻完全隐身，不抢画面 */
 const dockHover = ref(false)
 function onViewerPointerMove(e) {
   if (pan.active) return
   const fromBottom = window.innerHeight - e.clientY
-  if (fromBottom < 0 || fromBottom > 68) {
-    if (dockHover.value) dockHover.value = false
-    return
-  }
   const r = ensureStageRect()
   const w = r.width || window.innerWidth
   const left = r.left || 0
   const fromCenter = Math.abs(e.clientX - (left + w / 2))
-  const halfW = kind.value === 'video' ? 340 : 210
-  dockHover.value = fromCenter <= halfW
+  const enterHalfW = kind.value === 'video' ? 340 : 210
+  // 24px 迟滞死区（进入 62px / 退出 86px），杜绝鼠标停在底部边缘时 Dock 与原生视口来回切闪
+  if (dockHover.value) {
+    if (fromBottom < 0 || fromBottom > 86 || fromCenter > enterHalfW + 30) {
+      dockHover.value = false
+    }
+    return
+  }
+  if (fromBottom >= 0 && fromBottom <= 62 && fromCenter <= enterHalfW) {
+    dockHover.value = true
+  }
 }
 function onViewerLeave() {
   dockHover.value = false
 }
 let flipRaf = 0
+const flipActive = ref(false)
 /* 开灯箱的 FLIP 动画目标缩放：动画进行中用户一滚动滚轮就立刻跳到这个终态，
    再从他的缩放继续。不这么做的话动画每帧都在覆写 scale/tx/ty，和滚轮互相抢，
    屏幕上就会出现“放大残影”闪烁约半秒。 */
@@ -376,11 +372,271 @@ watch(() => meta.value?.modify_time, () => {
   if (lib.lightbox.path) reloadPreview(lib.lightbox.path, false)
 })
 
-/* 图片舞台：正常查看走 canvas（只画可视区域）；裁剪/旋转/翻转继续用 <img> 以复用既有坐标逻辑 */
+/* 图片舞台：常规查看及旋转/翻转全部走 WebGL2 零重绘纹理管线；仅裁剪/GIF/SVG 回退原生 <img> */
 const canvasStage = ref(null)
 const canvasMode = computed(() => kind.value === 'image' && !lib.viewer.cropMode
-  && lib.viewer.rot % 360 === 0 && !lib.viewer.flopX && !stageDead.value
+  && !stageDead.value
   && extOf(lib.lightbox.path) !== '.gif' && extOf(lib.lightbox.path) !== '.svg')
+
+/* 原生 Direct3D 11 + DXGI Flip-Model Waitable 加速层（Windows 零延迟主通道，无缝双层退让 WebGL2） */
+const NATIVE_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.bmp', '.ico', '.psd', '.psb', '.clip'])
+const NATIVE_TOP_BAR_H = 42
+const saveBusy = ref(false)
+const saveNote = ref('')
+const saveBackupPath = ref('')
+const cropBusy = ref(false)
+const cropNote = ref('')
+const cropAsk = ref(false) // 应用后三选一：另存为副本 / 覆盖原图 / 取消
+const nativeSupported = computed(() =>
+  canvasMode.value && NATIVE_IMAGE_EXTS.has(extOf(lib.lightbox.path))
+)
+const nativeShown = ref(false)
+const sidebarAnim = ref(false)
+const inspReserve = ref(lib.viewer.showInspector ? ((Number(lib.inspectorWidth) || 296) + 22) : 0)
+let inspHideTimer = 0
+let sidebarAnimTimer = 0
+let nativeEverUsed = false
+let nativeThemeObs = null
+let nativeDprCleanup = null
+let nativeUnsubs = []
+let lastNativeStats = null
+let lastNativeSeq = 0
+
+watch(
+  () => [lib.viewer.showInspector, lib.inspectorWidth],
+  ([show, w]) => {
+    if (inspHideTimer) { clearTimeout(inspHideTimer); inspHideTimer = 0 }
+    if (show) {
+      inspReserve.value = (Number(w) || 296) + 22
+    } else {
+      inspHideTimer = setTimeout(() => {
+        inspHideTimer = 0
+        inspReserve.value = 0
+      }, 210)
+    }
+  },
+  { immediate: true },
+)
+
+watch(() => lib.sidebarCollapsed, () => {
+  if (sidebarAnimTimer) clearTimeout(sidebarAnimTimer)
+  sidebarAnim.value = true
+  sidebarAnimTimer = setTimeout(() => {
+    sidebarAnimTimer = 0
+    sidebarAnim.value = false
+    updateStageRect()
+  }, 360)
+})
+
+const nativeBlocked = computed(() => !!(
+  !nativeSupported.value
+  || flipActive.value
+  || sidebarAnim.value
+  || lib.viewer.cropMode
+  || dockHover.value
+  || cropAsk.value
+  || saveBusy.value
+  || cropBusy.value
+  || saveNote.value
+  || cropNote.value
+  || (isPsd.value && (psdLoading.value || !!psdError.value))
+  || lib.contextMenu.open
+  || lib.dirMenu.open
+  || lib.trashMenu.open
+  || lib.confirmDialog.open
+  || lib.dupDialog.open
+  || lib.dupFinder.open
+  || lib.helpOpen
+  || lib.pluginsOpen
+  || lib.visualSearch?.open
+  || lib.titlebarPopupOpen
+  || lib.updateDialogOpen
+  || lib.taskProgress?.visible
+  || lib.filterBarOpen
+  || lib.panelResizing
+  || lib.brief.open
+  || lib.dropHint.active
+  || lib.importResult.open
+))
+
+function parseCssRgba(str) {
+  if (!str || typeof str !== 'string') return null
+  const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i.exec(str.trim())
+  if (!m) return null
+  return [
+    Math.max(0, Math.min(255, Number(m[1]))) / 255,
+    Math.max(0, Math.min(255, Number(m[2]))) / 255,
+    Math.max(0, Math.min(255, Number(m[3]))) / 255,
+    m[4] !== undefined ? Math.max(0, Math.min(1, Number(m[4]))) : 1,
+  ]
+}
+
+function resolveStageBgRgb() {
+  try {
+    const fg = stageEl.value ? parseCssRgba(getComputedStyle(stageEl.value).backgroundColor) : null
+    const base = parseCssRgba(getComputedStyle(document.body).backgroundColor) || [0.08, 0.08, 0.1, 1]
+    if (fg) {
+      const a = fg[3]
+      return [
+        fg[0] * a + base[0] * (1 - a),
+        fg[1] * a + base[1] * (1 - a),
+        fg[2] * a + base[2] * (1 - a),
+      ]
+    }
+    return [base[0], base[1], base[2]]
+  } catch {
+    return [0.07, 0.07, 0.09]
+  }
+}
+
+function pushNativeSync(forceTransform = false) {
+  if (!nativeSupported.value || nativeBlocked.value || !stageEl.value) {
+    if (nativeShown.value) {
+      nativeShown.value = false
+      canvasStage.value?.drawAt?.(live.tx, live.ty, live.scale)
+    }
+    if (nativeEverUsed) {
+      api.nativeViewerSync?.({
+        visible: false,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        dpr: window.devicePixelRatio || 1,
+        viewerLeft: 0,
+        viewerTop: 0,
+        viewerW: 1,
+        viewerH: 1,
+        mainClientH: window.innerHeight || 1,
+        centerOffsetX: 0,
+        centerOffsetY: 0,
+        tx: live.tx,
+        ty: live.ty,
+        scale: live.scale,
+        rot: lib.viewer.rot || 0,
+        flopX: !!lib.viewer.flopX,
+        grayscale: !!lib.grayscaleMode,
+        bgR: 0.055,
+        bgG: 0.063,
+        bgB: 0.082,
+        forceTransform: !!forceTransform,
+      })
+    }
+    return
+  }
+  const r = stageEl.value.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  const nxCss = r.left
+  const nyCss = r.top + NATIVE_TOP_BAR_H
+  const nwCss = Math.max(0, r.width - inspReserve.value)
+  const nhCss = Math.max(0, r.height - NATIVE_TOP_BAR_H)
+  const x = Math.round(nxCss * dpr)
+  const y = Math.round(nyCss * dpr)
+  const w = Math.max(0, Math.round((nxCss + nwCss) * dpr) - x)
+  const h = Math.max(0, Math.round((nyCss + nhCss) * dpr) - y)
+  if (w < 8 || h < 8) {
+    nativeShown.value = false
+    return
+  }
+  const vcx = r.left + r.width * 0.5
+  const vcy = r.top + r.height * 0.5
+  const ncx = (x + w * 0.5) / dpr
+  const ncy = (y + h * 0.5) / dpr
+  const [bgR, bgG, bgB] = resolveStageBgRgb()
+  nativeEverUsed = true
+  api.nativeViewerSync?.({
+    visible: true,
+    x,
+    y,
+    w,
+    h,
+    dpr,
+    viewerLeft: r.left,
+    viewerTop: r.top,
+    viewerW: r.width,
+    viewerH: r.height,
+    mainClientH: window.innerHeight || 1,
+    centerOffsetX: vcx - ncx,
+    centerOffsetY: vcy - ncy,
+    tx: live.tx,
+    ty: live.ty,
+    scale: live.scale,
+    rot: lib.viewer.rot || 0,
+    flopX: !!lib.viewer.flopX,
+    grayscale: !!lib.grayscaleMode,
+    bgR,
+    bgG,
+    bgB,
+    forceTransform: !!forceTransform,
+  })
+}
+
+function pushNativeImage() {
+  if (!nativeSupported.value) return
+  const img = meta.value
+  if (!img?.file_path) return
+  const fullPath = isPsd.value ? (psdFull.value || null) : img.file_path
+  const prevPath = (previewPath.value && !previewError.value) ? previewPath.value : null
+  const fbPath = (img.thumbnail_path && img.thumbnail_path !== 'SKIP') ? img.thumbnail_path : null
+  nativeEverUsed = true
+  api.nativeViewerSetImage?.({
+    key: img.file_path,
+    version: Number(img.modify_time || 0),
+    previewPath: prevPath,
+    fullPath,
+    fallbackPath: fbPath,
+    width: Number(img.width || 0),
+    height: Number(img.height || 0),
+    useFull: !!useFull.value,
+  })
+}
+
+watch(nativeBlocked, (blocked) => {
+  if (blocked) {
+    nativeShown.value = false
+    canvasStage.value?.drawAt?.(live.tx, live.ty, live.scale)
+    pushNativeSync(false)
+  } else {
+    pushNativeSync(true)
+  }
+})
+
+watch(
+  () => [
+    inspReserve.value,
+    stageGeomTick.value,
+    lib.viewer.rot,
+    lib.viewer.flopX,
+    lib.grayscaleMode,
+    lib.sidebarWidth,
+  ],
+  () => {
+    if (!nativeBlocked.value) pushNativeSync(false)
+  },
+)
+
+watch(
+  () => [
+    nativeSupported.value,
+    lib.lightbox.path,
+    meta.value?.modify_time,
+    meta.value?.width,
+    meta.value?.height,
+    previewPath.value,
+    previewError.value,
+    psdFull.value,
+    useFull.value,
+  ],
+  () => {
+    if (nativeSupported.value) {
+      pushNativeImage()
+      if (!nativeBlocked.value) pushNativeSync(false)
+    } else if (nativeEverUsed) {
+      nativeShown.value = false
+      api.nativeViewerHide?.(false)
+    }
+  },
+)
 const canvasFullSrc = computed(() => {
   const img = meta.value
   if (!img) return ''
@@ -426,7 +682,7 @@ function fitToWindow(animateFlip = false) {
   const TOP_INSET = 70, BOTTOM_INSET = 70
   const availH = Math.max(120, rect.height - TOP_INSET - BOTTOM_INSET)
   const targetScale = Math.min(availW / iw, availH / ih) || 1 /* 按工作区适配，可放大不超出 */
-  if (flipRaf) { cancelAnimationFrame(flipRaf); flipRaf = 0 }
+  if (flipRaf) { cancelAnimationFrame(flipRaf); flipRaf = 0; flipActive.value = false }
   if (storeSyncTimer) { clearTimeout(storeSyncTimer); storeSyncTimer = 0 }
   const orig = animateFlip === true ? lib.lightboxOrigin : null
   if (orig) lib.lightboxOrigin = null
@@ -437,6 +693,7 @@ function fitToWindow(animateFlip = false) {
     const dur = 360
     const t0 = performance.now()
     flipTargetScale = targetScale
+    flipActive.value = true
     live.scale = startScale
     live.tx = startTx
     live.ty = startTy
@@ -462,11 +719,13 @@ function fitToWindow(animateFlip = false) {
         flipRaf = requestAnimationFrame(step)
       } else {
         flipRaf = 0
+        flipActive.value = false
         live.scale = targetScale
         live.tx = 0
         live.ty = 0
         commitLiveToStore()
         syncTransformNow(0, 0, targetScale)
+        pushNativeSync(true)
       }
     }
     flipRaf = requestAnimationFrame(step)
@@ -476,23 +735,27 @@ function fitToWindow(animateFlip = false) {
   live.tx = 0; live.ty = 0
   commitLiveToStore()
   syncTransformNow(0, 0, targetScale)
+  pushNativeSync(true)
 }
 function oneToOne() {
   if (storeSyncTimer) { clearTimeout(storeSyncTimer); storeSyncTimer = 0 }
   live.scale = 1; live.tx = 0; live.ty = 0
   commitLiveToStore()
   syncTransformNow(0, 0, 1)
+  pushNativeSync(true)
 }
 /* 把进行中的开灯箱动画立刻收到终态（幂等），供任何用户交互打断它 */
 function finishFlip() {
   if (!flipRaf) return false
   cancelAnimationFrame(flipRaf)
   flipRaf = 0
+  flipActive.value = false
   live.scale = flipTargetScale
   live.tx = 0
   live.ty = 0
   commitLiveToStore()
   syncTransformNow(0, 0, flipTargetScale)
+  pushNativeSync(true)
   return true
 }
 
@@ -560,24 +823,114 @@ onMounted(() => {
     if (stageEl.value) stageRO.observe(stageEl.value)
   } catch {}
   window.addEventListener('resize', updateStageRect)
-  nextTick(() => fitToWindow(true))
+  // 监听双屏异 DPI 跨屏拖窗（例如 1.25× 主屏 ⇄ 2.5× 数位屏），及时刷新原生视口物理像素尺寸
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const watchDpr = () => {
+      if (nativeDprCleanup) { nativeDprCleanup(); nativeDprCleanup = null }
+      const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+      const onDprChange = () => {
+        updateStageRect()
+        if (!nativeBlocked.value) pushNativeSync(false)
+        watchDpr()
+      }
+      mq.addEventListener?.('change', onDprChange, { once: true })
+      nativeDprCleanup = () => mq.removeEventListener?.('change', onDprChange)
+    }
+    watchDpr()
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    nativeThemeObs = new MutationObserver(() => {
+      if (!nativeBlocked.value) pushNativeSync(false)
+    })
+    nativeThemeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+  }
+  nativeUnsubs = [
+    api.onNativeViewerSync?.((ev) => {
+      if (!ev || typeof ev.tx !== 'number') return
+      const seq = Number(ev.seq || 0)
+      if (seq > 0) {
+        if (seq < lastNativeSeq) return
+        lastNativeSeq = seq
+      }
+      live.tx = ev.tx
+      live.ty = ev.ty
+      if (typeof ev.scale === 'number' && ev.scale > 0) live.scale = ev.scale
+      if (ev.dragging) {
+        document.documentElement.dataset.panning = '1'
+      } else {
+        delete document.documentElement.dataset.panning
+        canvasStage.value?.drawAt?.(live.tx, live.ty, live.scale)
+        commitLiveToStore()
+        api.nativeViewerStats?.().then((st) => { if (st) lastNativeStats = st }).catch(() => {})
+      }
+    }),
+    api.onNativeViewerDockHover?.((ev) => {
+      if (ev?.show) {
+        canvasStage.value?.drawAt?.(live.tx, live.ty, live.scale)
+        dockHover.value = true
+      }
+    }),
+    api.onNativeViewerDblClick?.(() => {
+      dblClick()
+    }),
+    api.onNativeViewerContextMenu?.((ev) => {
+      const m = meta.value
+      if (!m) return
+      canvasStage.value?.drawAt?.(live.tx, live.ty, live.scale)
+      lib.openContextMenu(
+        { clientX: Number(ev?.clientX) || 0, clientY: Number(ev?.clientY) || 0, preventDefault() {} },
+        m,
+      )
+    }),
+    api.onNativeViewerState?.((ev) => {
+      const shown = !!(ev?.shown && !nativeBlocked.value && nativeSupported.value)
+      nativeShown.value = shown
+      if (shown) {
+        api.nativeViewerStats?.().then((st) => { if (st) lastNativeStats = st }).catch(() => {})
+      }
+    }),
+  ].filter((fn) => typeof fn === 'function')
+  nextTick(() => {
+    fitToWindow(true)
+    pushNativeImage()
+    if (!nativeBlocked.value) pushNativeSync(true)
+  })
   window.addEventListener('keydown', onKey)
   window.addEventListener('pointermove', onWinCropMove)
   window.addEventListener('pointerup', onWinCropUp)
   window.addEventListener('pointercancel', onWinCropUp)
-  /* 调试探针：验证“滚轮打断入场动画”与拖拽性能指标 */
+  /* 调试探针：验证“滚轮打断入场动画”、WebGL2 与原生 D3D11 性能指标 */
   window.__picViewer = () => ({
     scale: live.scale,
     tx: live.tx,
     ty: live.ty,
     flip: !!flipRaf,
+    nativeShown: nativeShown.value,
+    nativeBlocked: nativeBlocked.value,
+    nativeStats: lastNativeStats,
+    refreshNativeStats: () => api.nativeViewerStats?.(),
     perf: canvasStage.value?.getPerfStats?.() || null,
     preload: getPreloadStats(),
   })
 })
 onBeforeUnmount(() => {
   clearTimeout(previewSettleTimer)
-  clearTimeout(ambientTimer)
+  if (inspHideTimer) { clearTimeout(inspHideTimer); inspHideTimer = 0 }
+  if (sidebarAnimTimer) { clearTimeout(sidebarAnimTimer); sidebarAnimTimer = 0 }
+  nativeThemeObs?.disconnect()
+  nativeThemeObs = null
+  if (nativeDprCleanup) { nativeDprCleanup(); nativeDprCleanup = null }
+  for (const unsub of nativeUnsubs) { try { unsub() } catch {} }
+  nativeUnsubs = []
+  nativeShown.value = false
+  if (nativeEverUsed) {
+    api.nativeViewerHide?.(true)
+    nativeEverUsed = false
+  }
+  delete document.documentElement.dataset.panning
   cancelNeighborPrefetch()
   if (!lib.brief.open) clearDecodedPool()
   cleanupVideo()
@@ -592,6 +945,7 @@ onBeforeUnmount(() => {
   stageRO = null
   window.removeEventListener('resize', updateStageRect)
   window.removeEventListener('keydown', onKey)
+  if (HAS_RAW_POINTER) window.removeEventListener('pointerrawupdate', onRawMove)
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
@@ -624,6 +978,7 @@ function onWheel(e) {
   }
   live.scale = s1
   syncTransformNow(live.tx, live.ty, s1)
+  if (!nativeBlocked.value) pushNativeSync(true)
   if (wasPan) {
     pan.baseTx = live.tx
     pan.baseTy = live.ty
@@ -651,20 +1006,26 @@ function onDown(e) {
   pan.startX = e.clientX; pan.startY = e.clientY
   pan.baseTx = live.tx; pan.baseTy = live.ty
   pan.curTx = live.tx; pan.curTy = live.ty
+  pan.lastClientX = e.clientX; pan.lastClientY = e.clientY
   stageEl.value?.classList.add('is-panning')
+  document.documentElement.dataset.panning = '1'
   canvasStage.value?.setInteractive?.(true)
   if (pan.pointerId != null) {
     try { stageEl.value?.setPointerCapture?.(pan.pointerId) } catch {}
   }
-  window.addEventListener('pointermove', onMove)
+  if (HAS_RAW_POINTER) window.addEventListener('pointerrawupdate', onRawMove, { passive: true })
+  window.addEventListener('pointermove', onMove, { passive: true })
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
 }
-function onMove(e) {
+function handlePanSample(e, raw) {
   if (lib.viewer.cropMode && cropAction.value) return // 裁剪框拖拽由 window 级监听独占
   if (!pan.active) return
   if (pan.pointerId != null && e.pointerId != null && e.pointerId !== pan.pointerId) return
   const ev = e.getCoalescedEvents?.().at(-1) || e
+  if (ev.clientX === pan.lastClientX && ev.clientY === pan.lastClientY) return
+  pan.lastClientX = ev.clientX
+  pan.lastClientY = ev.clientY
   const dx = ev.clientX - pan.startX
   const dy = ev.clientY - pan.startY
   if (dx * dx + dy * dy > 16) {
@@ -685,7 +1046,13 @@ function onMove(e) {
     }
     return
   }
-  applyPan(pan.curTx, pan.curTy)
+  applyPan(pan.curTx, pan.curTy, raw)
+}
+function onRawMove(e) {
+  handlePanSample(e, true)
+}
+function onMove(e) {
+  handlePanSample(e, false)
 }
 function onUp(e) {
   if (pan.pointerId != null && e?.pointerId != null && e.pointerId !== pan.pointerId) return
@@ -704,9 +1071,6 @@ function onContext(e) {
 }
 
 /* 把当前旋转/翻转写回原图（先备份、失效缩略图/色板） */
-const saveBusy = ref(false)
-const saveNote = ref('')
-const saveBackupPath = ref('')
 async function saveTransform() {
   if (!hasTransform.value || saveBusy.value) return
   saveBusy.value = true
@@ -1019,9 +1383,6 @@ const cropAction = ref(null)     // null | draw | move | resize
 const activeHandle = ref('')
 const dragOff = ref({ x: 0, y: 0 })
 const ratioLock = ref('free')    // free | orig | 1:1 | 4:3 | 16:9
-const cropBusy = ref(false)
-const cropNote = ref('')
-const cropAsk = ref(false) // 应用后三选一：另存为副本 / 覆盖原图 / 取消
 
 function askCrop() {
   const n = cropNatural.value
@@ -1322,18 +1683,13 @@ function onKey(e) {
 
 <template>
   <div
-    ref="stageEl" class="viewer" :class="{ 'dock-show': dockHover, 'has-ambient': !!ambientBlurredUrl }"
+    ref="stageEl" class="viewer" :class="{ 'dock-show': dockHover, 'native-live': nativeShown }"
     @wheel="onWheel" @contextmenu="onContext"
     @pointerdown="onDown" @pointerleave="onViewerLeave"
     @pointermove="onViewerPointerMove"
     @dblclick="onViewerDblclick"
     :style="canvasMode ? { cursor: 'grab' } : undefined"
   >
-    <!-- 氛围底：离线预模糊后的 96px 底图铺底 + 暗角，切图交叉淡化 -->
-    <Transition name="amb">
-      <div v-if="ambientBlurredUrl" :key="ambientBlurredUrl" class="ambient" :style="{ backgroundImage: `url(&quot;${ambientBlurredUrl}&quot;)` }" />
-    </Transition>
-    <div v-if="ambientBlurredUrl" class="ambient-veil" />
     <!-- 视频：自绘控制条（无原生 UI） -->
     <video
       v-if="kind === 'video'"
@@ -1374,13 +1730,15 @@ function onKey(e) {
       />
       <div v-if="textState.note" class="text-note">{{ textState.note }}</div>
     </div>
-    <!-- 图片舞台：正常查看走 canvas；裁剪/旋转/翻转/未转入走 img -->
+    <!-- 图片舞台：正常查看及旋转/翻转走 WebGL2 零重绘纹理舞台；仅裁剪/GIF/SVG 走 img -->
     <template v-else-if="kind === 'image'">
       <CanvasStage v-if="canvasMode"
-        ref="canvasStage" :class="{ gray: lib.grayscaleMode }"
+        ref="canvasStage"
+        :style="nativeSupported ? { clipPath: `inset(${NATIVE_TOP_BAR_H}px ${inspReserve}px 0 0)` } : undefined"
         :preview-src="canvasPreviewSrc" :full-src="canvasFullSrc" :fallback-src="canvasFallbackSrc"
         :width="meta?.width || 0" :height="meta?.height || 0"
         :scale="lib.viewer.scale" :tx="lib.viewer.tx" :ty="lib.viewer.ty"
+        :rot="lib.viewer.rot" :flop-x="lib.viewer.flopX" :grayscale="lib.grayscaleMode"
         :use-full="useFull" @error="onCanvasError" />
       <img
         v-else-if="!stageDead"
@@ -1515,30 +1873,12 @@ function onKey(e) {
   display: flex; align-items: center; justify-content: center;
   background: var(--panel-strong);
   touch-action: none;
+  contain: layout style paint;
 }
 .viewer.is-panning,
 .viewer.is-panning .stage {
   cursor: grabbing !important;
 }
-/* ---- 氛围底（Ambient）：切图时离线预模糊烘焙为极小 JPEG 底图，拖拽缩放零实时高斯模糊开销 ---- */
-.ambient {
-  position: absolute; inset: -14%; z-index: 0; pointer-events: none;
-  background-size: cover; background-position: center;
-  filter: saturate(var(--amb-sat, 1.16)) brightness(var(--amb-bright, 1.04));
-  opacity: var(--amb-opacity, 0.20);
-  transform: translateZ(0);
-}
-/* 柔光罩：亮色主题只做极淡暖边晕，不压脏白底 */
-.ambient-veil {
-  position: absolute; inset: 0; z-index: 0; pointer-events: none;
-  background: radial-gradient(ellipse 80% 74% at 50% 50%, transparent 46%, var(--amb-veil, rgba(60, 50, 30, 0.05)) 100%);
-}
-.amb-enter-active, .amb-leave-active { transition: opacity 0.6s ease; }
-.amb-enter-from, .amb-leave-to { opacity: 0 !important; }
-.viewer.has-ambient .stage:not(.video) {
-  filter: drop-shadow(0 14px 34px rgba(0, 0, 0, 0.18)) drop-shadow(0 3px 8px rgba(0, 0, 0, 0.10));
-}
-@media (prefers-reduced-motion: reduce) { .ambient { animation: none; } }
 .viewer :deep(.canvas-stage) { z-index: 1; }
 .stage {
   /* 基础尺寸=原始像素，适配完全由 transform scale 负责（单一权威）

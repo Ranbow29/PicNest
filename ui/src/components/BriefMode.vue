@@ -5,7 +5,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useLibrary } from '../stores/library'
 import { fileUrl, api } from '../api'
 import { isTextPath, isVideoPath, extOf } from '../lib/fileKinds'
-import { renderAmbientBlur } from '../lib/ambientBlur'
 import { appActive } from '../lib/appActivity'
 import {
   isPreviewableImage,
@@ -192,17 +191,6 @@ const thumbSrc = computed(() => {
   return m?.thumbnail_path && m.thumbnail_path !== 'SKIP'
     ? fileUrl(m.thumbnail_path) + '?v=' + (m.modify_time || 0) : ''
 })
-const briefAmbientUrl = ref('')
-let briefAmbNonce = 0
-watch(thumbSrc, async (u) => {
-  const nonce = ++briefAmbNonce
-  if (!u) {
-    briefAmbientUrl.value = ''
-    return
-  }
-  const baked = await renderAmbientBlur(u, { size: 96, blur: 14 })
-  if (nonce === briefAmbNonce) briefAmbientUrl.value = baked || u
-}, { immediate: true })
 const canvasFullSrc = computed(() => {
   const m = meta.value
   if (!m) return ''
@@ -306,9 +294,9 @@ function ensureBriefRect() {
   if (!briefRect.width || !briefRect.height) updateBriefRect()
   return briefRect
 }
-function syncTransformNow(tx, ty, scale = live.scale) {
+function syncTransformNow(tx, ty, scale = live.scale, raw = false) {
   if (kind.value === 'image' && !noCanvas.value && canvasStage.value?.drawAt) {
-    canvasStage.value.drawAt(tx, ty, scale)
+    canvasStage.value.drawAt(tx, ty, scale, raw ? { raw: true } : undefined)
     return
   }
   const el = kind.value === 'video' ? videoEl.value : mediaEl.value
@@ -356,12 +344,13 @@ watch(() => lib.brief.path, () => {
 function next() { lib.briefNav(1) }
 function prev() { lib.briefNav(-1) }
 
-/* 平移：pointermove 同步直写 GPU 层（零 rAF 排队），松手写回 brief.tx/ty */
-const pan = { active: false, pointerId: null, x0: 0, y0: 0, tx0: 0, ty0: 0, tx: 0, ty: 0, moved: false }
-function applyPan(tx, ty) {
+/* 平移：pointerrawupdate + pointermove 同步直推 WebGL2 低延迟通道，松手写回 brief.tx/ty */
+const HAS_RAW_POINTER = typeof window !== 'undefined' && 'onpointerrawupdate' in window
+const pan = { active: false, pointerId: null, x0: 0, y0: 0, tx0: 0, ty0: 0, tx: 0, ty: 0, lastX: NaN, lastY: NaN, moved: false }
+function applyPan(tx, ty, raw = false) {
   live.tx = tx
   live.ty = ty
-  syncTransformNow(tx, ty, live.scale)
+  syncTransformNow(tx, ty, live.scale, raw)
 }
 /* ---- Ken Burns 缓慢推拉运镜 + 自动轮播（幻灯片） ---- */
 const kenBurnsOn = ref(localStorage.getItem('picnest.briefKenBurnsV2') === '1')
@@ -463,19 +452,24 @@ function onDown(e) {
   pan.x0 = e.clientX; pan.y0 = e.clientY
   pan.tx0 = live.tx; pan.ty0 = live.ty
   pan.tx = pan.tx0; pan.ty = pan.ty0
+  pan.lastX = e.clientX; pan.lastY = e.clientY
   pan.moved = false
   canvasStage.value?.setInteractive?.(true)
   if (pan.pointerId != null) {
     try { briefEl.value?.setPointerCapture?.(pan.pointerId) } catch {}
   }
-  window.addEventListener('pointermove', onMove)
+  if (HAS_RAW_POINTER) window.addEventListener('pointerrawupdate', onRawMove, { passive: true })
+  window.addEventListener('pointermove', onMove, { passive: true })
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
 }
-function onMove(e) {
+function handlePanSample(e, raw) {
   if (!pan.active) return
   if (pan.pointerId != null && e.pointerId != null && e.pointerId !== pan.pointerId) return
   const ev = e.getCoalescedEvents?.().at(-1) || e
+  if (ev.clientX === pan.lastX && ev.clientY === pan.lastY) return
+  pan.lastX = ev.clientX
+  pan.lastY = ev.clientY
   const dx = ev.clientX - pan.x0, dy = ev.clientY - pan.y0
   if (!pan.moved && dx * dx + dy * dy < 12.25) return
   if (!pan.moved) {
@@ -484,11 +478,14 @@ function onMove(e) {
   }
   pan.tx = pan.tx0 + dx
   pan.ty = pan.ty0 + dy
-  applyPan(pan.tx, pan.ty)
+  applyPan(pan.tx, pan.ty, raw)
 }
+function onRawMove(e) { handlePanSample(e, true) }
+function onMove(e) { handlePanSample(e, false) }
 function onUp(e) {
   if (!pan.active) return
   if (pan.pointerId != null && e?.pointerId != null && e.pointerId !== pan.pointerId) return
+  if (HAS_RAW_POINTER) window.removeEventListener('pointerrawupdate', onRawMove)
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
@@ -507,6 +504,7 @@ function onUp(e) {
   if (moved) {
     live.tx = pan.tx
     live.ty = pan.ty
+    syncTransformNow(live.tx, live.ty, live.scale, false)
     commitLiveToStore()
   } else {
     // 未拖拽平移，单击意图判定：
@@ -605,6 +603,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', updateBriefRect)
   document.removeEventListener('fullscreenchange', onFsChange)
   window.removeEventListener('keydown', onBriefKey)
+  if (HAS_RAW_POINTER) window.removeEventListener('pointerrawupdate', onRawMove)
   window.removeEventListener('pointermove', onMove)
   window.removeEventListener('pointerup', onUp)
   window.removeEventListener('pointercancel', onUp)
@@ -619,17 +618,13 @@ onBeforeUnmount(() => {
          :style="{ cursor: kind === 'image' ? 'grab' : 'default' }"
          @pointermove="onBriefPointerMove"
          @wheel.prevent="onWheel" @pointerdown="onDown" @contextmenu.prevent="onContext">
-      <!-- 氛围底：切图时离线预模糊烘焙为极小 JPEG 底图 + 深暗角，切图交叉淡化 -->
-      <Transition name="bamb">
-        <div v-if="kind === 'image' && briefAmbientUrl" :key="briefAmbientUrl" class="brief-amb" :style="{ backgroundImage: `url(&quot;${briefAmbientUrl}&quot;)` }" />
-      </Transition>
-      <div class="brief-vignette" />
       <div :key="lib.brief.path" class="brief-stage-wrap" :class="kbClass">
         <CanvasStage v-if="kind === 'image' && !imgDead && !noCanvas"
-          ref="canvasStage" :class="{ gray: lib.grayscaleMode }"
+          ref="canvasStage"
           :preview-src="canvasPreviewSrc" :full-src="canvasFullSrc" :fallback-src="thumbSrc"
           :width="meta?.width || 0" :height="meta?.height || 0"
           :scale="lib.brief.scale || 1" :tx="lib.brief.tx || 0" :ty="lib.brief.ty || 0"
+          :grayscale="lib.grayscaleMode" bg-color="#0b0b0d"
           :use-full="useFull" fit-mode @error="imgDead = true" />
         <img v-else-if="kind === 'image' && !imgDead" ref="mediaEl" :src="url" :class="{ gray: lib.grayscaleMode }"
              :style="mediaStyle" draggable="false" alt="" @error="imgDead = true" />
@@ -738,20 +733,6 @@ onBeforeUnmount(() => {
   position: fixed; top: 44px; left: 50%; transform: translateX(-50%); z-index: 2;
   padding: 5px 10px; border-radius: 8px; pointer-events: none;
   background: rgba(20, 18, 14, 0.62); color: #e8e2d6; font-size: 11.5px;
-}
-/* ---- 氛围底：离线预模糊后的影院 Ambilight 光晕，切图交叉淡化，拖动零实时模糊开销 ---- */
-.brief-amb {
-  position: absolute; inset: -15%; z-index: 0; pointer-events: none;
-  background-size: cover; background-position: center;
-  filter: saturate(1.6) brightness(0.55);
-  opacity: 0.85;
-  transform: translateZ(0);
-}
-.bamb-enter-active, .bamb-leave-active { transition: opacity 0.9s ease; }
-.bamb-enter-from, .bamb-leave-to { opacity: 0 !important; }
-.brief-vignette {
-  position: absolute; inset: 0; z-index: 0; pointer-events: none;
-  background: radial-gradient(ellipse 70% 65% at 50% 50%, transparent 35%, rgba(0, 0, 0, 0.55) 100%);
 }
 /* ---- 舞台与 Ken Burns 缓慢推拉运镜（仅在 1x 未缩放平移时生效，一缩放立即归零） ---- */
 .brief-stage-wrap {

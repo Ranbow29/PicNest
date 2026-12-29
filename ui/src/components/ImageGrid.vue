@@ -1054,8 +1054,7 @@ function setReorderLine(ctx) {
   if (!el) return
   if (!ctx) { el.style.display = 'none'; return }
   el.style.display = 'block'
-  el.style.left = ctx.x + 'px'
-  el.style.top = ctx.y + 'px'
+  el.style.transform = `translate3d(${ctx.x}px, ${ctx.y}px, 0)`
   el.style.height = ctx.h + 'px'
 }
 const subDropRel = ref(null)
@@ -1136,16 +1135,12 @@ function onCanvasDragOver(e) {
   e.preventDefault()
   e.stopPropagation()
   e.dataTransfer.dropEffect = 'move'
+  if (reorderPointer && reorderPointer.x === e.clientX && reorderPointer.y === e.clientY) return
   reorderPointer = { x: e.clientX, y: e.clientY }
-  if (reorderRAF) return
-  reorderRAF = requestAnimationFrame(() => {
-    reorderRAF = 0
-    const p = reorderPointer
-    const el = canvasEl.value
-    if (!p || !el) return
-    const rect = el.getBoundingClientRect()
-    updateReorderAt(p.x - rect.left, p.y - rect.top)
-  })
+  const el = canvasEl.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  updateReorderAt(e.clientX - rect.left, e.clientY - rect.top)
 }
 function onCanvasDragLeave(e) {
   const rect = e.currentTarget.getBoundingClientRect()
@@ -1495,10 +1490,11 @@ onBeforeUnmount(() => {
 }
 .canvas.dragging .cell:hover .hover-overlay { opacity: 0; }
 .reorder-line {
-  position: absolute; width: 3px; border-radius: 2px;
+  position: absolute; left: 0; top: 0; width: 3px; border-radius: 2px;
   background: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-weak);
   pointer-events: none; z-index: 5;
+  will-change: transform;
 }
 .marquee {
   position: absolute; z-index: 6; pointer-events: none;
