@@ -170,13 +170,13 @@ mod win_d3d {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-        ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+        ID3D11Query, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
         D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_MAP_WRITE_DISCARD,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS,
-        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
+        D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
         D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11_SHADER_RESOURCE_VIEW_DESC,
         D3D11_SHADER_RESOURCE_VIEW_DESC_0,
@@ -196,15 +196,14 @@ mod win_d3d {
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, KillTimer,
-        LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+        LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
         SetWindowPos, ShowWindow, CS_DBLCLKS, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_APP, WM_CAPTURECHANGED,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED,
         WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
         WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
-    const WM_APP_TEX_READY: u32 = WM_APP + 0x41;
     const TIMER_RETRY_PRESENT: usize = 1;
     const TIMER_WHEEL_SYNC: usize = 2;
     const MAILBOX_MIN_INTERVAL_US: u128 = 3300; // ~300Hz Mailbox 覆写：距 120Hz/240Hz VSync ≤3.3ms，无撕裂无背压
@@ -355,7 +354,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         Ok((w, h, rgba))
     }
 
-    fn spawn_decode(hwnd_raw: isize, epoch: u64, kind: SlotKind, path: String, version: u64) {
+    fn spawn_decode(app: AppHandle, epoch: u64, kind: SlotKind, path: String, version: u64) {
         let cache_key = format!("{}|{}", path, version);
         std::thread::spawn(move || {
             if DECODE_GEN.load(Ordering::Acquire) != epoch {
@@ -380,11 +379,15 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     rgba,
                 });
             }
-            if hwnd_raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut c_void)), WM_APP_TEX_READY, WPARAM(0), LPARAM(0));
-                }
-            }
+            let _ = app.run_on_main_thread(|| {
+                ENGINE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(eng) = guard.as_mut() {
+                            eng.drain_uploads();
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -425,11 +428,13 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     struct NativeViewerEngine {
         app: AppHandle,
         owner_hwnd: HWND,
-        hwnd: HWND,
+        hwnd: Option<HWND>,
         device: ID3D11Device,
         ctx: ID3D11DeviceContext,
-        swap_chain: IDXGISwapChain1,
+        factory: IDXGIFactory2,
+        swap_chain: Option<IDXGISwapChain1>,
         rtv: Option<ID3D11RenderTargetView>,
+        event_query: Option<ID3D11Query>,
         vs: ID3D11VertexShader,
         ps: ID3D11PixelShader,
         cb: ID3D11Buffer,
@@ -501,11 +506,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
 
     impl Drop for NativeViewerEngine {
         fn drop(&mut self) {
-            self.disarm_retry_timer();
-            self.disarm_wheel_timer();
-            if !self.hwnd.0.is_null() {
-                unsafe { let _ = DestroyWindow(self.hwnd); }
-            }
+            self.destroy_surface();
         }
     }
 
@@ -537,28 +538,6 @@ float4 ps_main(VSOut inp) : SV_TARGET {
 
         fn create(app: AppHandle, owner_hwnd: HWND) -> Result<Self, String> {
             Self::ensure_window_class()?;
-            let hinst = unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))? };
-            let cls_name = wide_null("PicNestNativeD3DViewport");
-            // 使用 Owned 顶层 WS_POPUP 而非 WS_CHILD：拥有独立 DWM 合成层，彻底根绝与 WebView2
-            // Chrome_WidgetWin_0 DirectComposition 表面同级重叠导致的偶发 Z-order 频闪，
-            // 且 Windows 内核原生保证其始终紧贴主窗之上、永远不压过其它前台软件（如 Eagle/CSP）。
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOPARENTNOTIFY,
-                    PCWSTR(cls_name.as_ptr()),
-                    PCWSTR::null(),
-                    WS_POPUP,
-                    0,
-                    0,
-                    64,
-                    64,
-                    Some(owner_hwnd),
-                    None,
-                    Some(hinst.into()),
-                    None,
-                )
-                .map_err(|e| format!("CreateWindowExW: {e}"))?
-            };
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device: Option<ID3D11Device> = None;
@@ -576,10 +555,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     Some(&mut chosen),
                     Some(&mut ctx),
                 )
-                .map_err(|e| {
-                    let _ = DestroyWindow(hwnd);
-                    format!("D3D11CreateDevice: {e}")
-                })?;
+                .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
             }
             let device = device.ok_or_else(|| "D3D11Device missing".to_string())?;
             let ctx = ctx.ok_or_else(|| "D3D11DeviceContext missing".to_string())?;
@@ -600,29 +576,13 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             };
             let factory: IDXGIFactory2 = unsafe { adapter.GetParent().map_err(|e| format!("GetParent IDXGIFactory2: {e}"))? };
 
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 64,
-                Height: 64,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 3,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-            };
-            let swap_chain = unsafe {
-                factory
-                    .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-                    .map_err(|e| {
-                        let _ = DestroyWindow(hwnd);
-                        format!("CreateSwapChainForHwnd: {e}")
-                    })?
+            let mut event_query: Option<ID3D11Query> = None;
+            let qdesc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
             };
             unsafe {
-                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                let _ = device.CreateQuery(&qdesc, Some(&mut event_query));
             }
 
             let vs_blob = compile_hlsl("vs_main", "vs_5_0")?;
@@ -681,14 +641,16 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             }
             let rasterizer = rasterizer.ok_or_else(|| "rasterizer missing".to_string())?;
 
-            let mut engine = Self {
+            let engine = Self {
                 app,
                 owner_hwnd,
-                hwnd,
+                hwnd: None,
                 device,
                 ctx,
-                swap_chain,
+                factory,
+                swap_chain: None,
                 rtv: None,
+                event_query,
                 vs,
                 ps,
                 cb,
@@ -751,15 +713,131 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 max_present_us: 0,
                 upload_ms: 0.0,
             };
-            engine.recreate_rtv()?;
             engine.publish_stats();
             Ok(engine)
         }
 
+        fn destroy_surface(&mut self) {
+            if self.dragging {
+                self.dragging = false;
+                unsafe { let _ = ReleaseCapture(); }
+            }
+            self.disarm_retry_timer();
+            self.disarm_wheel_timer();
+            self.dirty = false;
+            self.rtv = None;
+            unsafe {
+                self.ctx.OMSetRenderTargets(None, None);
+                self.ctx.Flush();
+            }
+            self.swap_chain = None;
+            if let Some(hwnd) = self.hwnd.take() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            self.set_hwnd_shown(false);
+        }
+
+        fn ensure_surface(&mut self, sx: i32, sy: i32, w: u32, h: u32) -> Result<(HWND, bool), String> {
+            let nw = w.max(2);
+            let nh = h.max(2);
+            if let Some(hwnd) = self.hwnd {
+                if self.swap_chain.is_some() {
+                    return Ok((hwnd, false));
+                }
+            }
+            self.destroy_surface();
+            let hinst = unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))? };
+            let cls_name = wide_null("PicNestNativeD3DViewport");
+            // 按需新建 Owned WS_POPUP + 全新 DXGI SwapChain：
+            // 退出灯箱或隐藏切图时旧窗体与旧交换链已彻底销毁，物理上杜绝 DWM 残留上一张图前端缓冲残像！
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOPARENTNOTIFY,
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    sx,
+                    sy,
+                    nw as i32,
+                    nh as i32,
+                    Some(self.owner_hwnd),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .map_err(|e| format!("CreateWindowExW: {e}"))?
+            };
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: nw,
+                Height: nh,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 3,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let swap_chain = unsafe {
+                self.factory
+                    .CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)
+                    .map_err(|e| {
+                        let _ = DestroyWindow(hwnd);
+                        format!("CreateSwapChainForHwnd: {e}")
+                    })?
+            };
+            unsafe {
+                let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+            self.hwnd = Some(hwnd);
+            self.swap_chain = Some(swap_chain);
+            self.screen_x = sx;
+            self.screen_y = sy;
+            self.phys_w = nw;
+            self.phys_h = nh;
+            if let Err(e) = self.recreate_rtv() {
+                self.destroy_surface();
+                return Err(e);
+            }
+            Ok((hwnd, true))
+        }
+
+        fn wait_gpu_sync(&self) {
+            let Some(ref q) = self.event_query else {
+                unsafe { self.ctx.Flush(); }
+                return;
+            };
+            unsafe {
+                self.ctx.End(q);
+                self.ctx.Flush();
+            }
+            let mut done: u32 = 0;
+            let t0 = Instant::now();
+            while t0.elapsed().as_millis() < 16 {
+                let ok = unsafe {
+                    self.ctx
+                        .GetData(q, Some(&mut done as *mut u32 as *mut c_void), 4, 0)
+                        .is_ok()
+                };
+                if ok && done != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
         fn recreate_rtv(&mut self) -> Result<(), String> {
             self.rtv = None;
+            let Some(ref sc) = self.swap_chain else {
+                return Err("SwapChain missing".to_string());
+            };
             let back_buf: ID3D11Texture2D = unsafe {
-                self.swap_chain.GetBuffer(0).map_err(|e| format!("SwapChain GetBuffer: {e}"))?
+                sc.GetBuffer(0).map_err(|e| format!("SwapChain GetBuffer: {e}"))?
             };
             let mut rtv: Option<ID3D11RenderTargetView> = None;
             unsafe {
@@ -779,11 +857,14 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             }
             self.phys_w = nw;
             self.phys_h = nh;
+            let Some(ref sc) = self.swap_chain else {
+                return;
+            };
             self.rtv = None;
             unsafe {
                 self.ctx.OMSetRenderTargets(None, None);
                 self.ctx.Flush();
-                let hr = self.swap_chain.ResizeBuffers(
+                let hr = sc.ResizeBuffers(
                     0,
                     nw,
                     nh,
@@ -792,25 +873,25 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 );
                 if hr.is_err() {
                     self.disabled = true;
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
                     self.want_visible = false;
-                    self.set_hwnd_shown(false);
+                    self.destroy_surface();
                     return;
                 }
             }
             if self.recreate_rtv().is_err() {
                 self.disabled = true;
-                unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
                 self.want_visible = false;
-                self.set_hwnd_shown(false);
+                self.destroy_surface();
             }
         }
 
         fn arm_retry_timer(&mut self) {
             if !self.retry_armed {
-                self.retry_armed = true;
-                unsafe {
-                    let _ = SetTimer(Some(self.hwnd), TIMER_RETRY_PRESENT, 4, None);
+                if let Some(hwnd) = self.hwnd {
+                    self.retry_armed = true;
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_RETRY_PRESENT, 4, None);
+                    }
                 }
             }
         }
@@ -818,24 +899,30 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         fn disarm_retry_timer(&mut self) {
             if self.retry_armed {
                 self.retry_armed = false;
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_RETRY_PRESENT);
+                if let Some(hwnd) = self.hwnd {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_RETRY_PRESENT);
+                    }
                 }
             }
         }
 
         fn arm_wheel_timer(&mut self) {
-            self.wheel_sync_armed = true;
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_WHEEL_SYNC, 50, None);
+            if let Some(hwnd) = self.hwnd {
+                self.wheel_sync_armed = true;
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_WHEEL_SYNC, 50, None);
+                }
             }
         }
 
         fn disarm_wheel_timer(&mut self) {
             if self.wheel_sync_armed {
                 self.wheel_sync_armed = false;
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_WHEEL_SYNC);
+                if let Some(hwnd) = self.hwnd {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_WHEEL_SYNC);
+                    }
                 }
             }
         }
@@ -860,13 +947,16 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             if self.disabled || !self.want_visible || self.owner_hidden || self.phys_w < 4 || self.phys_h < 4 {
                 return;
             }
+            let Some(hwnd) = self.hwnd else {
+                return;
+            };
             let (sx, sy) = self.owner_client_to_screen(self.bound_x, self.bound_y);
             if sx != self.screen_x || sy != self.screen_y {
                 self.screen_x = sx;
                 self.screen_y = sy;
                 unsafe {
                     let _ = SetWindowPos(
-                        self.hwnd,
+                        hwnd,
                         None,
                         sx,
                         sy,
@@ -884,18 +974,8 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             }
             self.owner_hidden = hidden;
             if hidden {
-                if self.dragging {
-                    self.dragging = false;
-                    unsafe { let _ = ReleaseCapture(); }
-                }
-                self.disarm_retry_timer();
-                self.disarm_wheel_timer();
-                if self.hwnd_shown {
-                    unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-                    self.set_hwnd_shown(false);
-                }
+                self.destroy_surface();
             } else {
-                self.sync_pos_to_owner();
                 self.show_if_ready();
             }
         }
@@ -908,13 +988,19 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 return;
             }
             let (sx, sy) = self.owner_client_to_screen(self.bound_x, self.bound_y);
+            let Ok((hwnd, _fresh)) = self.ensure_surface(sx, sy, self.phys_w, self.phys_h) else {
+                self.disabled = true;
+                return;
+            };
             if !self.hwnd_shown {
                 self.screen_x = sx;
                 self.screen_y = sy;
                 self.try_present(0);
+                // 等待 GPU 将新图首帧完全光栅进交换链后再显窗（~0.1ms），彻底杜绝首帧黑闪或残像
+                self.wait_gpu_sync();
                 unsafe {
                     let _ = SetWindowPos(
-                        self.hwnd,
+                        hwnd,
                         None,
                         sx,
                         sy,
@@ -922,7 +1008,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                         self.phys_h as i32,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
                 }
                 self.set_hwnd_shown(true);
             } else {
@@ -931,7 +1017,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     self.screen_y = sy;
                     unsafe {
                         let _ = SetWindowPos(
-                            self.hwnd,
+                            hwnd,
                             None,
                             sx,
                             sy,
@@ -1125,7 +1211,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 if let Some(fp) = self.full_path.clone() {
                     self.use_full = true;
                     self.full_requested = true;
-                    spawn_decode(self.hwnd.0 as isize, self.current_gen, SlotKind::Full, fp, self.current_version);
+                    spawn_decode(self.app.clone(), self.current_gen, SlotKind::Full, fp, self.current_version);
                 }
             }
         }
@@ -1238,12 +1324,14 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 }
             }
 
-            let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            let Some(ref sc) = self.swap_chain else {
+                return;
+            };
+            let hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
             if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                 self.disabled = true;
-                unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
                 self.want_visible = false;
-                self.set_hwnd_shown(false);
+                self.destroy_surface();
                 return;
             }
             let us = t0.elapsed().as_micros() as u64;
@@ -1297,18 +1385,10 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             }
 
             if !p.visible || p.w < 4 || p.h < 4 {
-                if self.dragging {
-                    self.dragging = false;
-                    unsafe { let _ = ReleaseCapture(); }
-                }
                 self.want_visible = false;
                 self.dock_hover_sent = false;
-                self.disarm_retry_timer();
-                self.disarm_wheel_timer();
-                if self.hwnd_shown {
-                    unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-                    self.set_hwnd_shown(false);
-                }
+                // 隐藏即销毁旧交换链表面（保留 Device/Shader/纹理），杜绝任何残像闪帧（Dock 旋转/切图/重开灯箱均零残像）
+                self.destroy_surface();
                 self.publish_stats();
                 return;
             }
@@ -1326,39 +1406,50 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 self.dock_hover_sent = false;
             }
 
-            if size_changed {
-                // 先重建交换链并立刻渲染新尺寸帧，再同步窗体大小，杜绝 ResizeBuffers 后闪一帧空黑
-                self.resize_if_needed(nw, nh);
-                if self.active_image().is_some() && !self.owner_hidden {
-                    self.try_present(0);
+            if self.hwnd.is_some() {
+                if size_changed {
+                    // 先重建交换链并立刻渲染新尺寸帧，再同步窗体大小，杜绝 ResizeBuffers 后闪一帧空黑
+                    self.resize_if_needed(nw, nh);
+                    if self.active_image().is_some() && !self.owner_hidden {
+                        self.try_present(0);
+                    }
+                    self.screen_x = sx;
+                    self.screen_y = sy;
+                    if let Some(hwnd) = self.hwnd {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                sx,
+                                sy,
+                                p.w,
+                                p.h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                } else if pos_changed {
+                    self.screen_x = sx;
+                    self.screen_y = sy;
+                    if let Some(hwnd) = self.hwnd {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                sx,
+                                sy,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                 }
+            } else {
+                self.phys_w = nw.max(2);
+                self.phys_h = nh.max(2);
                 self.screen_x = sx;
                 self.screen_y = sy;
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        None,
-                        sx,
-                        sy,
-                        p.w,
-                        p.h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            } else if pos_changed {
-                self.screen_x = sx;
-                self.screen_y = sy;
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        None,
-                        sx,
-                        sy,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
             }
 
             self.show_if_ready();
@@ -1391,12 +1482,18 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 self.full_path = p.full_path.clone();
                 self.full_requested = false;
 
+                // 若切新图时窗口处于隐藏态（例如在底部 Dock 切图或关灯箱后重开），直接销毁旧交换链，
+                // 物理抹除上一张图的 DWM 前端缓冲，杜绝切回显窗瞬间闪出一帧上一张图残像！
+                if !self.hwnd_shown {
+                    self.destroy_surface();
+                }
+
                 if let Some(prev) = p.preview_path.filter(|s| !s.is_empty()) {
                     let ck = format!("{}|{}", prev, p.version);
                     if let Some(hit) = self.find_preview_lru(&ck) {
                         self.preview_tex = Some(hit);
                     } else {
-                        spawn_decode(self.hwnd.0 as isize, epoch, SlotKind::Preview, prev, p.version);
+                        spawn_decode(self.app.clone(), epoch, SlotKind::Preview, prev, p.version);
                     }
                 }
                 if self.preview_tex.is_none() {
@@ -1405,22 +1502,21 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                         if let Some(hit) = self.find_preview_lru(&ck) {
                             self.fallback_tex = Some(hit);
                         } else {
-                            spawn_decode(self.hwnd.0 as isize, epoch, SlotKind::Fallback, fb, p.version);
+                            spawn_decode(self.app.clone(), epoch, SlotKind::Fallback, fb, p.version);
                         }
                     }
                 }
                 if p.use_full {
                     if let Some(fp) = self.full_path.clone().filter(|s| !s.is_empty()) {
                         self.full_requested = true;
-                        spawn_decode(self.hwnd.0 as isize, epoch, SlotKind::Full, fp, p.version);
+                        spawn_decode(self.app.clone(), epoch, SlotKind::Full, fp, p.version);
                     }
                 }
                 if self.active_image().is_some() {
                     self.show_if_ready();
-                } else if self.hwnd_shown {
-                    // 新图纹理尚未到达 GPU：先隐藏子窗体，无缝露出底下的 WebGL2 预加载帧，杜绝切图闪空屏
-                    unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-                    self.set_hwnd_shown(false);
+                } else if self.hwnd_shown || self.hwnd.is_some() {
+                    // 新图纹理尚未到达 GPU：销毁含旧图缓冲的交换链，露出底下 WebGL2 预加载帧，新图就绪后再全新建立
+                    self.destroy_surface();
                 }
                 self.publish_stats();
                 return;
@@ -1435,7 +1531,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                         self.preview_tex = Some(hit);
                         self.show_if_ready();
                     } else {
-                        spawn_decode(self.hwnd.0 as isize, self.current_gen, SlotKind::Preview, prev, p.version);
+                        spawn_decode(self.app.clone(), self.current_gen, SlotKind::Preview, prev, p.version);
                     }
                 }
             }
@@ -1453,18 +1549,10 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         }
 
         fn hide(&mut self, release_textures: bool) {
-            if self.dragging {
-                self.dragging = false;
-                unsafe { let _ = ReleaseCapture(); }
-            }
             self.want_visible = false;
             self.dock_hover_sent = false;
-            self.disarm_retry_timer();
-            self.disarm_wheel_timer();
-            if self.hwnd_shown {
-                unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-                self.set_hwnd_shown(false);
-            }
+            // 无论临时隐藏还是退出灯箱，均销毁旧表面彻底消除 DWM 旧前端缓冲残像
+            self.destroy_surface();
             if release_textures {
                 DECODE_GEN.fetch_add(1, Ordering::AcqRel);
                 if let Ok(mut q) = upload_queue().lock() {
@@ -1533,7 +1621,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(guard) = cell.try_borrow() {
                         if let Some(eng) = guard.as_ref() {
-                            if eng.hwnd == hwnd {
+                            if eng.hwnd == Some(hwnd) {
                                 unsafe {
                                     if GetForegroundWindow() != eng.owner_hwnd {
                                         let _ = SetForegroundWindow(eng.owner_hwnd);
@@ -1558,7 +1646,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd && eng.hwnd_shown {
+                            if eng.hwnd == Some(hwnd) && eng.hwnd_shown {
                                 eng.try_present(8);
                             }
                         }
@@ -1571,9 +1659,9 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     ENGINE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(eng) = guard.as_mut() {
-                                if eng.hwnd == hwnd && eng.dirty && eng.hwnd_shown {
+                                if eng.hwnd == Some(hwnd) && eng.dirty && eng.hwnd_shown {
                                     eng.try_present(0);
-                                } else if eng.hwnd == hwnd {
+                                } else if eng.hwnd == Some(hwnd) {
                                     eng.disarm_retry_timer();
                                 }
                             }
@@ -1585,7 +1673,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     ENGINE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(eng) = guard.as_mut() {
-                                if eng.hwnd == hwnd {
+                                if eng.hwnd == Some(hwnd) {
                                     eng.disarm_wheel_timer();
                                     eng.emit_sync(eng.dragging);
                                 }
@@ -1595,18 +1683,6 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     return LRESULT(0);
                 }
             }
-            WM_APP_TEX_READY => {
-                ENGINE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd {
-                                eng.drain_uploads();
-                            }
-                        }
-                    }
-                });
-                return LRESULT(0);
-            }
             WM_LBUTTONDOWN => {
                 let x = loword_i16(lparam.0 as usize);
                 let y = hiword_i16(lparam.0 as usize);
@@ -1614,7 +1690,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd {
+                            if eng.hwnd == Some(hwnd) {
                                 eng.dragging = true;
                                 eng.did_drag = false;
                                 eng.drag_start_x = x;
@@ -1635,7 +1711,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd != hwnd {
+                            if eng.hwnd != Some(hwnd) {
                                 return;
                             }
                             if eng.dragging {
@@ -1647,7 +1723,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                                 }
                                 eng.tx = eng.drag_base_tx + dx;
                                 eng.ty = eng.drag_base_ty + dy;
-                                // 零延迟 Mailbox 热路径：最高 500Hz 直刷 DWM 待翻页后备缓冲，最新坐标距 VSync ≤2ms
+                                // 零延迟 Mailbox 热路径：直刷 DWM 待翻页后备缓冲，最新坐标距 VSync ≤3.3ms
                                 if eng.last_present_at.elapsed().as_micros() >= MAILBOX_MIN_INTERVAL_US {
                                     eng.try_present(0);
                                 } else {
@@ -1679,7 +1755,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd && eng.dragging {
+                            if eng.hwnd == Some(hwnd) && eng.dragging {
                                 eng.dragging = false;
                                 if eng.dirty {
                                     eng.try_present(16);
@@ -1696,7 +1772,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd {
+                            if eng.hwnd == Some(hwnd) {
                                 let _ = eng.app.emit("picnest:native-viewer-dblclick", json!({}));
                             }
                         }
@@ -1713,7 +1789,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd == hwnd {
+                            if eng.hwnd == Some(hwnd) {
                                 let dpr = eng.dpr.max(1.0);
                                 let client_x = (eng.bound_x + x) as f64 / dpr;
                                 let client_y = (eng.bound_y + y) as f64 / dpr;
@@ -1738,7 +1814,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 ENGINE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(eng) = guard.as_mut() {
-                            if eng.hwnd != hwnd {
+                            if eng.hwnd != Some(hwnd) {
                                 return;
                             }
                             let dpr = eng.dpr.max(1.0);

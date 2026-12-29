@@ -31,7 +31,7 @@
 
 | 文件名 | 说明 | 文件大小 | SHA-256 校验和 |
 | :--- | :--- | :--- | :--- |
-| **`PicNest-v1.3.1-windows-x64-portable.zip`** | 绿色便携包（内含 `PicNest.exe` 与画师指南） | **5.00 MB** | `046FD4CB13596DADA324DCF61D1156FC9BCC1694B59FD4124AD96CC83D329BC7` |
+| **`PicNest-v1.3.1-windows-x64-portable.zip`** | 绿色便携包（内含 `PicNest.exe` 与画师指南） | **5.00 MB** | `DAD7F3684E08B855B475F54D0EA0D562AE4B0141BDC5DC6A4AD995AAEA15DFEB` |
 
 > **使用方法**：
 > - **全新使用**：解压 `PicNest-v1.3.1-windows-x64-portable.zip` 到任意目录双击 `PicNest.exe` 即可使用。
