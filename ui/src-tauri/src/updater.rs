@@ -82,6 +82,16 @@ fn compare_semver(a: &str, b: &str) -> i32 {
     }
 }
 
+/// 从文本里提取首个 64 位十六进制 SHA-256（大写）
+fn extract_sha256_from_text(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_uppercase());
+        }
+    }
+    None
+}
+
 /// 从 release 资产或正文里提取 SHA-256（大写 64 位 hex）
 fn extract_sha256(release: &Value, asset: Option<&Value>) -> Option<String> {
     if let Some(a) = asset {
@@ -96,16 +106,12 @@ fn extract_sha256(release: &Value, asset: Option<&Value>) -> Option<String> {
         }
     }
     let body = release.get("body").and_then(|v| v.as_str()).unwrap_or("");
-    for token in body.split(|c: char| !c.is_ascii_hexdigit()) {
-        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(token.to_uppercase());
-        }
-    }
-    None
+    extract_sha256_from_text(body)
 }
 
 /// 用 curl 拉一段 JSON（GitHub API 在国内基本必须走代理）。
-/// 代理节点偶尔会握手失败（schannel 35），所以带一次重试。
+/// 不传 `--fail`：这样 HTTP 403 限流时仍可读取 GitHub 返回的 JSON 错误体，
+/// 让上层精准触发无配额限制的网页兜底链，而不是裸抛 `curl: (22) 403`。
 fn curl_json(url: &str, timeout_secs: u64) -> Result<Value, String> {
     let seq = UPDATE_PROBE_SEQ.fetch_add(1, Ordering::SeqCst);
     let tmp = std::env::temp_dir().join(format!(
@@ -125,7 +131,7 @@ fn curl_json(url: &str, timeout_secs: u64) -> Result<Value, String> {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.args(["--fail", "-s", "-S", "-L", "--max-time"])
+        cmd.args(["-s", "-S", "-L", "--max-time"])
             .arg(timeout_secs.to_string())
             .arg("--connect-timeout")
             .arg("15");
@@ -165,6 +171,245 @@ fn curl_json(url: &str, timeout_secs: u64) -> Result<Value, String> {
     }
 
     Err(last_err)
+}
+
+/// 用 curl 拉一段 UTF-8 文本（用于 GitHub 网页端点与 Release Markdown 兜底，不消耗 API 配额）
+fn curl_text(url: &str, timeout_secs: u64) -> Result<String, String> {
+    let mut cmd = Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(["--fail", "-s", "-S", "-L", "--max-time"])
+        .arg(timeout_secs.to_string())
+        .arg("--connect-timeout")
+        .arg("10");
+    if is_loopback_url(url) {
+        cmd.args(["--noproxy", "127.0.0.1,localhost"]);
+    } else if let Some(p) = detect_proxy() {
+        cmd.arg("--proxy").arg(p);
+    }
+    cmd.arg("-A")
+        .arg(format!("PicNest-Desktop-App/{}", current_version()))
+        .arg(url);
+    let out = cmd.output().map_err(|e| format!("启动请求失败: {e}"))?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if e.is_empty() {
+            format!("请求失败 ({:?})", out.status.code())
+        } else {
+            e
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebAssetInfo {
+    name: String,
+    download_url: String,
+    size_bytes: u64,
+    sha256: Option<String>,
+    published_at: String,
+}
+
+fn parse_human_size_bytes(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let num_str = &text[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let unit_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let unit = text[unit_start..j].to_ascii_uppercase();
+            let mult: f64 = match unit.as_str() {
+                "B" | "BYTES" => 1.0,
+                "KB" | "KIB" => 1024.0,
+                "MB" | "MIB" => 1024.0 * 1024.0,
+                "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+                _ => 0.0,
+            };
+            if mult > 0.0 {
+                if let Ok(val) = num_str.parse::<f64>() {
+                    if val.is_finite() && val > 0.0 {
+                        return (val * mult).round() as u64;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    0
+}
+
+fn extract_sha256_prefixed(text: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find("sha256:") {
+        let start = pos + rel + 7;
+        let rest = &text[start..];
+        let hex: String = rest
+            .chars()
+            .skip_while(|c| c.is_ascii_whitespace())
+            .take(64)
+            .collect();
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hex.to_uppercase());
+        }
+        pos = start;
+    }
+    None
+}
+
+/// 解析 GitHub `releases/expanded_assets/<tag>` HTML 片段，提取便携包 ZIP、官方 SHA-256、体积与发布时间。
+fn parse_expanded_assets_html(html: &str) -> Option<WebAssetInfo> {
+    let mut candidates = Vec::new();
+    for chunk in html.split("<li").skip(1) {
+        let block = chunk.split("</li>").next().unwrap_or(chunk);
+        let mut scan = block;
+        let mut found_href = None;
+        while let Some(idx) = scan.find("href=\"") {
+            let after = &scan[idx + 6..];
+            if let Some(end) = after.find('"') {
+                let href = &after[..end];
+                if href.contains("/releases/download/") {
+                    found_href = Some(href.to_string());
+                    break;
+                }
+                scan = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        let Some(href) = found_href else {
+            continue;
+        };
+        let download_url = if href.starts_with("http://") || href.starts_with("https://") {
+            href.clone()
+        } else {
+            format!("https://github.com{}", href)
+        };
+        let name = href
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let sha256 = extract_sha256_prefixed(block);
+        let published_at = block
+            .find("datetime=\"")
+            .and_then(|idx| {
+                let after = &block[idx + 10..];
+                after.find('"').map(|e| after[..e].to_string())
+            })
+            .unwrap_or_default();
+        // 体积位于 `>` 与 `<` 之间（如 `>4.98 MB</span>`），按文本段扫描避免误匹配 SVG 属性
+        let mut size_bytes = 0u64;
+        for seg in block.split('>') {
+            let text_part = seg.split('<').next().unwrap_or("").trim();
+            if text_part.len() >= 3 && text_part.len() <= 24 {
+                let s = parse_human_size_bytes(text_part);
+                if s > 0 {
+                    size_bytes = s;
+                    break;
+                }
+            }
+        }
+        candidates.push(WebAssetInfo {
+            name,
+            download_url,
+            size_bytes,
+            sha256,
+            published_at,
+        });
+    }
+    candidates
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".zip") && !n.contains("extension")
+        })
+        .or_else(|| candidates.first())
+        .cloned()
+}
+
+/// API 被限流（HTTP 403）或异常时的零限流全功能网页兜底链：
+/// 1. `releases/latest` 302 跳转拿最新 Tag（0 API 配额）
+/// 2. `releases/expanded_assets/<tag>` 拿便携包下载直链、官方 SHA-256、文件大小与发布时间
+/// 3. `raw.githubusercontent.com/.../docs/RELEASE-<tag>.md` 补齐完整 Markdown 更新日志
+fn check_update_via_web_fallback(cur: &str) -> Option<Value> {
+    let tag = latest_tag_via_redirect()?;
+    let remote = tag.trim_start_matches(['v', 'V']).to_string();
+    let latest = if remote.is_empty() {
+        cur.to_string()
+    } else {
+        remote
+    };
+    let has_update = compare_semver(&latest, cur) > 0;
+    let html_url = format!("https://github.com/{}/releases/tag/{}", REPO, tag);
+
+    let expanded_url = format!(
+        "https://github.com/{}/releases/expanded_assets/{}",
+        REPO, tag
+    );
+    let asset = curl_text(&expanded_url, 10)
+        .ok()
+        .and_then(|html| parse_expanded_assets_html(&html));
+
+    let notes_url = format!(
+        "https://raw.githubusercontent.com/{}/{}/docs/RELEASE-{}.md",
+        REPO, tag, tag
+    );
+    let release_notes = curl_text(&notes_url, 6).unwrap_or_default();
+    let release_name = release_notes
+        .lines()
+        .find_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("# ").map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("PicNest {}", tag));
+
+    let expected_sha = asset
+        .as_ref()
+        .and_then(|a| a.sha256.clone())
+        .or_else(|| extract_sha256_from_text(&release_notes));
+
+    Some(json!({
+        "ok": true,
+        "hasUpdate": has_update,
+        "currentVersion": cur,
+        "latestVersion": latest,
+        "tag": tag,
+        "releaseName": release_name,
+        "releaseNotes": release_notes,
+        "publishedAt": asset.as_ref().map(|a| a.published_at.as_str()).unwrap_or(""),
+        "htmlUrl": html_url,
+        "assetUrl": asset.as_ref().map(|a| a.download_url.as_str()),
+        "assetName": asset.as_ref().map(|a| a.name.as_str()),
+        "assetSize": asset.as_ref().map(|a| a.size_bytes).unwrap_or(0),
+        "expectedSha256": expected_sha,
+        "source": "github-web-fallback",
+    }))
 }
 
 /// API 被限流时的兜底：跟 releases/latest 的重定向拿 tag（不消耗 API 配额）
@@ -207,6 +452,7 @@ fn latest_tag_via_redirect() -> Option<String> {
 /// 检查更新（同步实现，Tauri 命令包一层 async）
 pub fn do_check_update(api_url: Option<&str>) -> Value {
     let cur = current_version();
+    let is_default_github = api_url.map(|s| s.trim().is_empty()).unwrap_or(true);
     let url = api_url
         .map(|s| s.to_string())
         .filter(|s| !s.trim().is_empty())
@@ -215,6 +461,11 @@ pub fn do_check_update(api_url: Option<&str>) -> Value {
     let release = match curl_json(&url, 12) {
         Ok(v) => v,
         Err(e) => {
+            if is_default_github {
+                if let Some(fallback) = check_update_via_web_fallback(&cur) {
+                    return fallback;
+                }
+            }
             // 网络不通时给出可读提示，而不是裸错误码
             return json!({
                 "ok": false,
@@ -234,27 +485,16 @@ pub fn do_check_update(api_url: Option<&str>) -> Value {
             .to_string();
         let low = msg.to_lowercase();
         if low.contains("rate limit") {
-            // 限流时退一步：只看 releases/latest 跳转的 tag，至少能告诉用户「有新版本」
-            if let Some(tag) = latest_tag_via_redirect() {
-                let remote = tag.trim_start_matches(['v', 'V']).to_string();
-                let has = compare_semver(&remote, &cur) > 0;
-                return json!({
-                    "ok": true,
-                    "hasUpdate": has,
-                    "currentVersion": cur,
-                    "latestVersion": remote,
-                    "tag": tag,
-                    "htmlUrl": format!("https://github.com/{}/releases/tag/{}", REPO, tag),
-                    "assetUrl": null,
-                    "expectedSha256": null,
-                    "message": "GitHub API 速率受限：只能查到版本号，自动下载不可用，请用「浏览器下载」"
-                });
+            if is_default_github {
+                if let Some(fallback) = check_update_via_web_fallback(&cur) {
+                    return fallback;
+                }
             }
             return json!({
                 "ok": false,
                 "currentVersion": cur,
                 "htmlUrl": FALLBACK_HTML,
-                "error": "GitHub API 速率限制（同一 IP 每小时 60 次），请稍后再试或开启代理"
+                "error": "GitHub API 速率限制（同一 IP 每小时 60 次），请稍后再试或切换代理节点"
             });
         }
         if low.contains("not found") {
@@ -266,6 +506,11 @@ pub fn do_check_update(api_url: Option<&str>) -> Value {
                 "htmlUrl": FALLBACK_HTML,
                 "message": "暂未发布正式版本"
             });
+        }
+        if is_default_github {
+            if let Some(fallback) = check_update_via_web_fallback(&cur) {
+                return fallback;
+            }
         }
         if !msg.trim().is_empty() {
             return json!({
@@ -1482,6 +1727,55 @@ mod tests {
         assert_eq!(result["latestVersion"], json!("9.9.9"));
         assert_eq!(result["assetName"], json!("PicNest-v9.9.9-windows-x64.zip"));
         assert!(tmp.path().is_dir());
+    }
+
+    #[test]
+    fn parse_expanded_assets_html_extracts_portable_zip_sha_and_meta() {
+        let sample = r#"
+        <ul>
+          <li class="Box-row">
+            <a href="/Ranbow29/PicNest/releases/download/v1.3.1/PicNest-extension-v0.3.4.zip">ext</a>
+            <span>55 KB</span>
+          </li>
+          <li class="Box-row">
+            <a href="/Ranbow29/PicNest/releases/download/v1.3.1/PicNest-v1.3.1-windows-x64-portable.zip">
+              <span>PicNest-v1.3.1-windows-x64-portable.zip</span>
+            </a>
+            <span>sha256:1694f606b2772d70f2a08d8241ce059f073d37e67a757b4f92658259855b65fd</span>
+            <span>4.98 MB</span>
+            <relative-time datetime="2026-12-29T11:06:27Z">2026-12-29T11:06:27Z</relative-time>
+          </li>
+          <li class="Box-row">
+            <a href="/Ranbow29/PicNest/archive/refs/tags/v1.3.1.zip">Source code</a>
+          </li>
+        </ul>
+        "#;
+        let info = parse_expanded_assets_html(sample).expect("asset parsed");
+        assert_eq!(info.name, "PicNest-v1.3.1-windows-x64-portable.zip");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/Ranbow29/PicNest/releases/download/v1.3.1/PicNest-v1.3.1-windows-x64-portable.zip"
+        );
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("1694F606B2772D70F2A08D8241CE059F073D37E67A757B4F92658259855B65FD")
+        );
+        assert_eq!(info.published_at, "2026-12-29T11:06:27Z");
+        assert!(info.size_bytes > 5_000_000 && info.size_bytes < 5_400_000);
+    }
+
+    #[test]
+    fn check_update_handles_http_403_rate_limit_json_without_curl_fail() {
+        let server = MockServer::new(
+            403,
+            br#"{"message":"API rate limit exceeded for 20.230.135.129"}"#,
+        );
+        let result = do_check_update(Some(&format!("{}/latest", server.base_url)));
+        assert_eq!(result["ok"], json!(false), "{result}");
+        assert!(
+            result["error"].as_str().unwrap_or("").contains("速率限制"),
+            "expected friendly rate-limit error, got: {result}"
+        );
     }
 
     /// 真实联网检查（默认跳过）：`cargo test -- --ignored live_check_update`

@@ -1,7 +1,7 @@
 # PicNest v1.3.1 (纯 Rust 原生 Direct3D 11 零延迟灯箱 · WebGL2 硬件舞台 · 超大原图跟手拖拽)
 
 > 🎨 **专为画师、原画设计师与视觉创作者打造的轻量级开源本地素材管理中心**  
-> 本次版本针对 **大图灯箱拖拽与缩放跟手度** 进行了一次彻底的底层架构跃迁：在 Windows 上引入 **纯 Rust 原生 Direct3D 11 + DXGI Flip-Model Mailbox 独立视口引擎**，绕开 WebView2 / Chromium 的浏览器输入与合成管线，让千万像素原稿的平移与滚轮缩放真正做到“贴死鼠标指针、零频闪零掉帧”，同时绿色便携包依然控制在 **`4.98 MB`**。
+> 本次版本针对 **大图灯箱拖拽与缩放跟手度** 进行了一次彻底的底层架构跃迁：在 Windows 上引入 **纯 Rust 原生 Direct3D 11 + DXGI Flip-Model Mailbox 独立视口引擎**，绕开 WebView2 / Chromium 的浏览器输入与合成管线，让千万像素原稿的平移与滚轮缩放真正做到“贴死鼠标指针、零频闪零掉帧”，同时绿色便携包依然控制在 **`5.00 MB`**。
 
 ---
 
@@ -22,13 +22,16 @@
 - **消除灯箱拖图期间后台干扰**：灯箱开启时自动卸载黑曜棱镜潮汐层并暂停全局 `pointermove` 监听与画纸 SVG 噪点叠加，拖图期间自动关闭详情面板毛玻璃模糊，释放全部合成带宽给画面。
 - **修复原生拖出（`WH_MOUSE_LL`）阻塞**：`drag.rs` 缓存主窗 `HWND` 改用直接 Win32 `GetWindowRect` 轮询窗口边界，消除跨线程阻塞 Tauri 主消息循环；网格重排指示线改走 `translate3d` GPU 合成。
 
+### 4. 自动更新抗 403 限流加固
+- **零配额 GitHub 网页全功能兜底链**：修复共享代理节点触发 GitHub REST API 403 限流（每小时 60 次）时 `curl --fail` 误杀兜底逻辑的问题；当 API 受限时自动无缝切换至 `releases/latest` + `expanded_assets` + Raw Release Markdown 通道，同样完整获取版本号、更新日志、便携包下载直链与官方 SHA-256 校验和，国内共享节点也能一键热更新。
+
 ---
 
 ## 📦 下载与校验 (Assets)
 
 | 文件名 | 说明 | 文件大小 | SHA-256 校验和 |
 | :--- | :--- | :--- | :--- |
-| **`PicNest-v1.3.1-windows-x64-portable.zip`** | 绿色便携包（内含 `PicNest.exe` 与画师指南） | **4.98 MB** | `1694F606B2772D70F2A08D8241CE059F073D37E67A757B4F92658259855B65FD` |
+| **`PicNest-v1.3.1-windows-x64-portable.zip`** | 绿色便携包（内含 `PicNest.exe` 与画师指南） | **5.00 MB** | `046FD4CB13596DADA324DCF61D1156FC9BCC1694B59FD4124AD96CC83D329BC7` |
 
 > **使用方法**：
 > - **全新使用**：解压 `PicNest-v1.3.1-windows-x64-portable.zip` 到任意目录双击 `PicNest.exe` 即可使用。
